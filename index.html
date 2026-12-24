@@ -1,5 +1,7 @@
+<!doctype html>
 <html>
 <head>
+<meta charset="utf-8">
 <title>MicroCube @vseplet</title>
 <style>
   html, body { margin: 0; height: 100%; background: #0a0c10; color: #dfe6f2; font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
@@ -11,7 +13,7 @@
   body.clean #panel, body.clean #hud { display: none; }
 </style>
 </head>
-<div>
+<body>
 <canvas id="cv"></canvas><div id="hud"></div><div id="aim"></div><div id="panel"></div>
 <script type="module">
 import { Pane } from 'https://cdn.jsdelivr.net/npm/tweakpane@4.0.5/dist/tweakpane.min.js';
@@ -66,61 +68,106 @@ let AO = true;
 let AO_STRENGTH = 0.6;
 
 // ─────────────────────────── WORLD ───────────────────────────
-const LMAX = Math.log2(N) | 0;
+const LMAX = Math.log2(N) | 0; // 9
 const CL = Math.log2(CELL) | 0, CM = CELL - 1, CELL3 = CELL ** 3, NC = N / CELL;
-const lv = [null, ...Array.from({ length: LMAX }, (_, i) => new Uint8Array((N >> (i + 1)) ** 3))];
+const OCC3 = CELL3 >> 3;       // 512 байт на кирпич 16³: битовые маски 2×2×2 для вокселей L=0
+
+// Плоская битовая пирамида для L = 2..LMAX (всего 2.29 МБ вместо 18.3 МБ):
+// каждый байт на уровне L хранит 8 бит заполненности своих 2×2×2 детей уровня (L - 1).
+const POFF = new Int32Array(LMAX + 1);
+let pyrBytes = 0;
+for(let L = 2; L <= LMAX; L++) {
+  POFF[L] = pyrBytes;
+  pyrBytes += (N >> L) ** 3;
+}
+const pyr = new Uint8Array(pyrBytes);
 let wox = -(N >> 1), woz = -(N >> 1);
 
-const pyrBytes = lv.reduce((s, a) => s + (a ? a.byteLength : 0), 0);
 const cellB = new Int32Array(NC ** 3).fill(-1);
 let blocks = new Uint8Array(CELL3 * 64);
+let brickOcc = new Uint8Array(OCC3 * 64);
+let brickFull = new Uint8Array(64 * 64); // 64 байта на кирпич: флаг монолитности блоков 4×4×4
 let blockCount = 0;
 const freeB = [];
 
-const cellAt = (x, y, z) => ((z >> CL) * NC + (y >> CL)) * NC + (x >> CL);
-const inCell = (x, y, z) => ((z & CM) * CELL + (y & CM)) * CELL + (x & CM);
+const cellAt = (x, y, z) => ((z >> 4) << 10) | ((y >> 4) << 5) | (x >> 4);
+const inCell = (x, y, z) => ((z & 15) << 8) | ((y & 15) << 4) | (x & 15);
 const inBox = (x, y, z) => (x | y | z) >= 0 && x < N && y < N && z < N;
 
 const allocCell = (c) => {
   const b = freeB.length ? freeB.pop() : blockCount++;
   if((b + 1) * CELL3 > blocks.length) {
-    const grown = new Uint8Array(blocks.length * 2);
-    grown.set(blocks);
-    blocks = grown;
+    const cap = (blocks.length / CELL3) * 2;
+    const gb = new Uint8Array(cap * CELL3); gb.set(blocks); blocks = gb;
+    const go = new Uint8Array(cap * OCC3); go.set(brickOcc); brickOcc = go;
+    const gf = new Uint8Array(cap * 64); gf.set(brickFull); brickFull = gf;
   }
-  blocks.fill(0, b * CELL3, (b + 1) * CELL3);
+  blocks.fill(0, b << 12, (b + 1) << 12);
+  brickOcc.fill(0, b << 9, (b + 1) << 9);
+  brickFull.fill(0, b << 6, (b + 1) << 6);
   return cellB[c] = b;
 };
 
 const voxAt = (x, y, z) => {
-  const b = cellB[cellAt(x, y, z)];
-  return b < 0 ? 0 : blocks[b * CELL3 + inCell(x, y, z)];
+  const b = cellB[((z >> 4) << 10) | ((y >> 4) << 5) | (x >> 4)];
+  return b < 0 ? 0 : blocks[(b << 12) | ((z & 15) << 8) | ((y & 15) << 4) | (x & 15)];
 };
+
+const occFast = (x, y, z) => {
+  if((x | y | z) < 0 || x >= N || y >= N || z >= N) return 0;
+  const b = cellB[((z >> 4) << 10) | ((y >> 4) << 5) | (x >> 4)];
+  if(b < 0) return 0;
+  const m = brickOcc[(b << 9) | (((z & 15) >> 1) << 6) | (((y & 15) >> 1) << 3) | ((x & 15) >> 1)];
+  return (m >>> (((z & 1) << 2) | ((y & 1) << 1) | (x & 1))) & 1;
+};
+
 const voxSet = (x, y, z, t) => {
   const c = cellAt(x, y, z);
   let b = cellB[c];
   if(b < 0) { if(t === 0) return; b = allocCell(c); }
-  blocks[b * CELL3 + inCell(x, y, z)] = t;
+  blocks[(b << 12) | inCell(x, y, z)] = t;
+  const oi = (b << 9) | (((z & 15) >> 1) << 6) | (((y & 15) >> 1) << 3) | ((x & 15) >> 1);
+  const bit = 1 << (((z & 1) << 2) | ((y & 1) << 1) | (x & 1));
+  if(t) brickOcc[oi] |= bit; else brickOcc[oi] &= ~bit;
 };
 const getVox = (x, y, z) => inBox(x, y, z) ? voxAt(x, y, z) : 0;
 
 const reduceBox = (x0, y0, z0, x1, y1, z1) => {
   x0 = Math.max(0, x0); y0 = Math.max(0, y0); z0 = Math.max(0, z0);
   x1 = Math.min(N - 1, x1); y1 = Math.min(N - 1, y1); z1 = Math.min(N - 1, z1);
-  for(let L = 1; L <= LMAX; L++) {
+  x0 >>= 2; y0 >>= 2; z0 >>= 2; x1 >>= 2; y1 >>= 2; z1 >>= 2;
+  for(let z = z0; z <= z1; z++) for(let y = y0; y <= y1; y++) {
+    const cz = z >> 2, cy = y >> 2;
+    const oz = ((z & 3) << 1) << 6, oy = ((y & 3) << 1) << 3;
+    const fz = (z & 3) << 4, fy = (y & 3) << 2;
+    const row = (z << 14) | (y << 7);
+    for(let x = x0; x <= x1; x++) {
+      const b = cellB[(cz << 10) | (cy << 5) | (x >> 2)];
+      if(b < 0) { pyr[row + x] = 0; continue; }
+      const bo = (b << 9) | oz | oy | ((x & 3) << 1);
+      const o0 = brickOcc[bo], o1 = brickOcc[bo + 1], o2 = brickOcc[bo + 8], o3 = brickOcc[bo + 9];
+      const o4 = brickOcc[bo + 64], o5 = brickOcc[bo + 65], o6 = brickOcc[bo + 72], o7 = brickOcc[bo + 73];
+      pyr[row + x] =
+        (o0 ? 1 : 0) | (o1 ? 2 : 0) | (o2 ? 4 : 0) | (o3 ? 8 : 0) |
+        (o4 ? 16 : 0) | (o5 ? 32 : 0) | (o6 ? 64 : 0) | (o7 ? 128 : 0);
+      brickFull[(b << 6) | fz | fy | (x & 3)] = (o0 & o1 & o2 & o3 & o4 & o5 & o6 & o7) === 0xFF ? 1 : 0;
+    }
+  }
+  for(let L = 3; L <= LMAX; L++) {
     x0 >>= 1; y0 >>= 1; z0 >>= 1; x1 >>= 1; y1 >>= 1; z1 >>= 1;
-    const n = N >> L, cn = N >> (L - 1);
-    for(let z = z0; z <= z1; z++) for(let y = y0; y <= y1; y++) for(let x = x0; x <= x1; x++) {
-      let any;
-      if(L === 1) {
-        const px = 2 * x, py = 2 * y, pz = 2 * z;
-        any = voxAt(px, py, pz) || voxAt(px + 1, py, pz) || voxAt(px, py + 1, pz) || voxAt(px + 1, py + 1, pz)
-          || voxAt(px, py, pz + 1) || voxAt(px + 1, py, pz + 1) || voxAt(px, py + 1, pz + 1) || voxAt(px + 1, py + 1, pz + 1);
-      } else {
-        const c = ((2 * z * cn) + 2 * y) * cn + 2 * x, p = cn * cn, d = lv[L - 1];
-        any = d[c] || d[c + 1] || d[c + cn] || d[c + cn + 1] || d[c + p] || d[c + p + 1] || d[c + p + cn] || d[c + p + cn + 1];
+    const s = LMAX - L, cs = s + 1, cn = 1 << cs, cp = 1 << (cs * 2);
+    const prevOff = POFF[L - 1], curOff = POFF[L];
+    for(let z = z0; z <= z1; z++) for(let y = y0; y <= y1; y++) {
+      const row = curOff + ((z << (s * 2)) | (y << s));
+      const crow = prevOff + (((z << 1) << (cs * 2)) | ((y << 1) << cs));
+      for(let x = x0; x <= x1; x++) {
+        const c = crow + (x << 1);
+        pyr[row + x] =
+          (pyr[c] ? 1 : 0) | (pyr[c + 1] ? 2 : 0) |
+          (pyr[c + cn] ? 4 : 0) | (pyr[c + cn + 1] ? 8 : 0) |
+          (pyr[c + cp] ? 16 : 0) | (pyr[c + cp + 1] ? 32 : 0) |
+          (pyr[c + cp + cn] ? 64 : 0) | (pyr[c + cp + cn + 1] ? 128 : 0);
       }
-      lv[L][(z * n + y) * n + x] = any ? 1 : 0;
     }
   }
 };
@@ -133,7 +180,7 @@ const sphereEdit = (cx, cy, cz, r, t) => {
     if(dx * dx + dy * dy + dz * dz > r2) continue;
     const x = x0 + dx, y = y0 + dy, z = z0 + dz;
     if(!inBox(x, y, z)) continue;
-    const v = voxAt(x, y, z);
+    const v = occFast(x, y, z);
     if(t === 0 ? v === 0 : v !== 0) continue;
     voxSet(x, y, z, t);
   }
@@ -152,21 +199,28 @@ const vnoise = (x, z, s) => {
   const a = hash2(ix, iz, s), b = hash2(ix + 1, iz, s), c = hash2(ix, iz + 1, s), d = hash2(ix + 1, iz + 1, s);
   return (a + (b - a) * ux) * (1 - uz) + (c + (d - c) * ux) * uz;
 };
-
 const noise3 = (x, y, z, s) => {
   const iy = Math.floor(y), f = y - iy, u = f * f * (3 - 2 * f);
   return vnoise(x, z, s + iy * 37) * (1 - u) + vnoise(x, z, s + (iy + 1) * 37) * u;
 };
 
 const MATS = 14, SHADES = 3;
-const PAL = [[0, 0, 0]];
-for(let m = 0; m < MATS; m++) {
-  const u = m / (MATS - 1);
-  const hue = 0.32 - u * 0.30, sat = 0.16 + 0.24 * Math.abs(Math.sin(m * 1.7)), val = 0.40 + 0.34 * u;
-  for(let s = 0; s < SHADES; s++) {
-    const v = val * (0.86 + s * 0.14), c = v * sat, x = c * (1 - Math.abs((hue * 6) % 2 - 1));
-    const rgb = hue < 1 / 6 ? [c, x, 0] : hue < 1 / 3 ? [x, c, 0] : [0, c, x];
-    PAL.push(rgb.map((q) => Math.round((q + v - c) * 255)));
+const PAL_R = new Uint8Array(1 + MATS * SHADES);
+const PAL_G = new Uint8Array(1 + MATS * SHADES);
+const PAL_B = new Uint8Array(1 + MATS * SHADES);
+{
+  let idx = 1;
+  for(let m = 0; m < MATS; m++) {
+    const u = m / (MATS - 1);
+    const hue = 0.32 - u * 0.30, sat = 0.16 + 0.24 * Math.abs(Math.sin(m * 1.7)), val = 0.40 + 0.34 * u;
+    for(let s = 0; s < SHADES; s++) {
+      const v = val * (0.86 + s * 0.14), c = v * sat, x = c * (1 - Math.abs((hue * 6) % 2 - 1));
+      const rgb = hue < 1 / 6 ? [c, x, 0] : hue < 1 / 3 ? [x, c, 0] : [0, c, x];
+      PAL_R[idx] = Math.round((rgb[0] + v - c) * 255);
+      PAL_G[idx] = Math.round((rgb[1] + v - c) * 255);
+      PAL_B[idx] = Math.round((rgb[2] + v - c) * 255);
+      idx++;
+    }
   }
 }
 const base = (m) => 1 + m * SHADES;
@@ -180,43 +234,79 @@ const heightAt = (wx, wz) => {
   return Math.round(GROUND + (n - 0.5) * HILLS * 2 + ridge * ridge * HILLS * 0.8);
 };
 const blockTop = (wx, wz) => Math.round(heightAt(wx, wz) / BLOCK) * BLOCK;
-
 const isleAt = (wx, y, wz) => Math.abs(y - ISLE_Y) > ISLE_SIZE * 1.4 ? 0
   : noise3(wx / ISLE_SIZE, y / (ISLE_SIZE * 0.6), wz / ISLE_SIZE, 53) - Math.abs(y - ISLE_Y) / (ISLE_SIZE * 1.4);
+
+const ISLE_MIN_Y = Math.max(0, Math.floor((ISLE_Y - ISLE_SIZE * 1.4) / BLOCK) * BLOCK);
+const ISLE_MAX_Y = Math.min(N, Math.ceil((ISLE_Y + ISLE_SIZE * 1.4) / BLOCK) * BLOCK);
 
 const genColumn = (x, z) => {
   const wx = wox + x, wz = woz + z;
   const h = blockTop(wx, wz);
   const bx = Math.floor(wx / BLOCK), bz = Math.floor(wz / BLOCK);
+  const lvl = (h - GROUND + HILLS) / (2 * HILLS) + (vnoise(wx / (6 * SCALE), wz / (6 * SCALE), 31) - 0.5) * 0.28;
+  const bandBase = vnoise(wx / (40 * SCALE), wz / (40 * SCALE), 21) * 6;
+  const mTop0 = Math.max(0, Math.min(MATS - 1, (lvl * MATS) | 0));
+  const mTop1 = Math.max(0, mTop0 - 1);
+  const yEnd = Math.max(h, ISLE_MAX_Y);
   let cave = 1, isle = 0, isleTop = false, cy = -1, b = -1;
-  for(let y = 0; y < N; y++) {
-    let t = 0;
-    if((y >> CL) !== cy) { cy = y >> CL; b = cellB[cellAt(x, y, z)]; }
-    if(y % BLOCK === 0) {
+  const cBase = ((z >> 4) << 10) | (x >> 4);
+  const inXZ = ((z & 15) << 8) | (x & 15);
+  const occXZ = (((z & 15) >> 1) << 6) | ((x & 15) >> 1);
+  const bitXZ = ((z & 1) << 2) | (x & 1);
+
+  for(let y = 0; y < yEnd; y++) {
+    if(y >= h && y < ISLE_MIN_Y) {
+      const gapEnd = Math.min(yEnd, ISLE_MIN_Y);
+      while(y < gapEnd) {
+        const cb = cellB[cBase | ((y >> 4) << 5)];
+        if(cb >= 0) {
+          blocks[(cb << 12) | inXZ | ((y & 15) << 4)] = 0;
+          brickOcc[(cb << 9) | occXZ | (((y & 15) >> 1) << 3)] &= ~(1 << (bitXZ | ((y & 1) << 1)));
+        }
+        y++;
+      }
+      if(y >= yEnd) break;
+      cy = -1;
+    }
+    if((y >> 4) !== cy) { cy = y >> 4; b = cellB[cBase | (cy << 5)]; }
+    if((y & 3) === 0) {
       if(y < h) cave = Math.abs(noise3(wx / CAVE_SIZE, y / CAVE_SIZE, wz / CAVE_SIZE, 41) - 0.5);
       else { isle = isleAt(wx, y, wz); isleTop = isle > ISLE_AMOUNT && isleAt(wx, y + BLOCK, wz) <= ISLE_AMOUNT; }
     }
     const solid = y < h ? !(cave < CAVE_WIDTH && (y < h - BLOCK * 2 || cave < CAVE_WIDTH * 0.35)) : isle > ISLE_AMOUNT;
+    let t = 0;
     if(solid) {
-      const depthBlocks = y < h ? Math.floor((h - 1 - y) / BLOCK) : (isleTop ? 0 : 2);
-      const by = Math.floor(y / BLOCK);
-      const lvl = (h - GROUND + HILLS) / (2 * HILLS) + (vnoise(wx / (6 * SCALE), wz / (6 * SCALE), 31) - 0.5) * 0.28;
-      const band = vnoise(wx / (40 * SCALE), wz / (40 * SCALE), 21) * 6 + y / (2.5 * SCALE);
-      const m = depthBlocks === 0 ? Math.max(0, Math.min(MATS - 1, (lvl * MATS) | 0))
-        : depthBlocks === 1 ? Math.max(0, Math.min(MATS - 1, (lvl * MATS) | 0) - 1)
-        : (Math.floor(band) % MATS + MATS) % MATS;
-      t = pick(m, bx, by, bz);
+      const depthBlocks = y < h ? ((h - 1 - y) >> 2) : (isleTop ? 0 : 2);
+      const m = depthBlocks === 0 ? mTop0 : depthBlocks === 1 ? mTop1
+        : (Math.floor(bandBase + y / (2.5 * SCALE)) % MATS + MATS) % MATS;
+      t = pick(m, bx, y >> 2, bz);
       if(hash2(wx * 3, wz * 5, y) > 0.82) t = base(m) + (t - base(m) + 1) % SHADES;
     }
-    if(t !== 0 && b < 0) b = allocCell(cellAt(x, y, z));
-    if(b >= 0) blocks[b * CELL3 + inCell(x, y, z)] = t;
+    if(t !== 0 && b < 0) b = allocCell(cBase | (cy << 5));
+    if(b >= 0) {
+      blocks[(b << 12) | inXZ | ((y & 15) << 4)] = t;
+      const oi = (b << 9) | occXZ | (((y & 15) >> 1) << 3);
+      const bit = 1 << (bitXZ | ((y & 1) << 1));
+      if(t) brickOcc[oi] |= bit; else brickOcc[oi] &= ~bit;
+    }
+  }
+  for(let cyHigh = yEnd >> 4; cyHigh < NC; cyHigh++) {
+    const cb = cellB[cBase | (cyHigh << 5)];
+    if(cb < 0) continue;
+    const y0 = Math.max(yEnd, cyHigh << 4), y1 = (cyHigh + 1) << 4;
+    for(let y = y0; y < y1; y++) {
+      blocks[(cb << 12) | inXZ | ((y & 15) << 4)] = 0;
+      brickOcc[(cb << 9) | occXZ | (((y & 15) >> 1) << 3)] &= ~(1 << (bitXZ | ((y & 1) << 1)));
+    }
   }
 };
+
 const pending = [];
 const shiftWorld = (dx, dz) => {
   const s = dx ? Math.sign(dx) : Math.sign(dz);
   const axis = dx ? 0 : 2;
-  let topRebuild = 1;
+  let topRebuild = 2;
 
   const moveGrid = (arr, n, step, blank = 0) => {
     if(axis === 0) {
@@ -239,18 +329,28 @@ const shiftWorld = (dx, dz) => {
     if(gone && cellB[c] >= 0) { freeB.push(cellB[c]); cellB[c] = -1; }
   }
   moveGrid(cellB, NC, stepC, -1);
-  for(let L = 1; L <= LMAX; L++) {
+
+  for(let L = 2; L <= LMAX; L++) {
     const step = CHUNK >> L;
     if(step < 1 || (step << L) !== CHUNK) { topRebuild = L; break; }
-    moveGrid(lv[L], N >> L, step);
+    const n = N >> L;
+    moveGrid(pyr.subarray(POFF[L], POFF[L] + n * n * n), n, step, 0);
     topRebuild = L + 1;
   }
   for(let L = topRebuild; L <= LMAX; L++) {
-    const n = N >> L, cn = N >> (L - 1), d = lv[L - 1], p = cn * cn;
-    for(let z = 0; z < n; z++) for(let y = 0; y < n; y++) for(let x = 0; x < n; x++) {
-      const c = ((2 * z * cn) + 2 * y) * cn + 2 * x;
-      lv[L][(z * n + y) * n + x] = (d[c] || d[c + 1] || d[c + cn] || d[c + cn + 1]
-        || d[c + p] || d[c + p + 1] || d[c + p + cn] || d[c + p + cn + 1]) ? 1 : 0;
+    const sh = LMAX - L, csh = sh + 1, cn = 1 << csh, cp = 1 << (csh * 2);
+    const prevOff = POFF[L - 1], curOff = POFF[L], n = 1 << sh;
+    for(let z = 0; z < n; z++) for(let y = 0; y < n; y++) {
+      const row = curOff + ((z << (sh * 2)) | (y << sh));
+      const crow = prevOff + (((z << 1) << (csh * 2)) | ((y << 1) << csh));
+      for(let x = 0; x < n; x++) {
+        const c = crow + (x << 1);
+        pyr[row + x] =
+          (pyr[c] ? 1 : 0) | (pyr[c + 1] ? 2 : 0) |
+          (pyr[c + cn] ? 4 : 0) | (pyr[c + cn + 1] ? 8 : 0) |
+          (pyr[c + cp] ? 16 : 0) | (pyr[c + cp + 1] ? 32 : 0) |
+          (pyr[c + cp + cn] ? 64 : 0) | (pyr[c + cp + cn + 1] ? 128 : 0);
+      }
     }
   }
 
@@ -258,7 +358,8 @@ const shiftWorld = (dx, dz) => {
 
   for(let i = pending.length - 1; i >= 0; i--) {
     const j = pending[i];
-    if(axis === 0) { j.x0 -= s * CHUNK; j.x1 -= s * CHUNK; j.x -= s * CHUNK; } else { j.z0 -= s * CHUNK; j.z1 -= s * CHUNK; j.z -= s * CHUNK; }
+    if(axis === 0) { j.x0 -= s * CHUNK; j.x1 -= s * CHUNK; j.x -= s * CHUNK; }
+    else { j.z0 -= s * CHUNK; j.z1 -= s * CHUNK; j.z -= s * CHUNK; }
     if(j.x1 <= 0 || j.z1 <= 0 || j.x0 >= N || j.z0 >= N) { pending.splice(i, 1); continue; }
     const cx0 = Math.max(0, j.x0), cz0 = Math.max(0, j.z0);
     if(cx0 !== j.x0 || cz0 !== j.z0 || j.x1 > N || j.z1 > N) {
@@ -274,6 +375,7 @@ const shiftWorld = (dx, dz) => {
   job.x = job.x0; job.z = job.z0;
   pending.push(job);
 };
+
 const pumpPending = (budgetMs) => {
   if(!pending.length) return;
   if(pending.length > 1) budgetMs *= pending.length;
@@ -287,96 +389,355 @@ const pumpPending = (budgetMs) => {
       count++;
       if(++job.x >= job.x1) { job.x = job.x0; job.z++; }
     }
-    reduceBox(job.x0, 0, z0, job.x1, N - 1, Math.min(job.z1, job.z + 1));
+    reduceBox(job.x0, 0, z0, job.x1 - 1, N - 1, Math.min(job.z1 - 1, job.z));
     if(job.z >= job.z1) pending.shift();
   }
 };
 
 // ─────────────────────────── RAYCAST ───────────────────────────
-const st = { t: 0, axis: 0, vx: 0, vy: 0, vz: 0, type: 0, nx: 0, ny: 0, nz: 0, clipT0: 0, clipT1: 0 };
+const st = { t: 0, axis: 0, vx: 0, vy: 0, vz: 0, type: 0, nx: 0, ny: 0, nz: 0, face: 0, clipT0: 0, clipT1: 0 };
 const EPS = 1e-5;
 
-const exitFast = (ox, oy, oz, idx1, idy1, idz1, size, ix, iy, iz) => {
-  const bx = ix * size, by = iy * size, bz = iz * size;
-  let tx = Infinity, ty = Infinity, tz = Infinity;
-  if(idx1 > 0) tx = (bx + size - ox) * idx1; else if(idx1 < 0) tx = (bx - ox) * idx1;
-  if(idy1 > 0) ty = (by + size - oy) * idy1; else if(idy1 < 0) ty = (by - oy) * idy1;
-  if(idz1 > 0) tz = (bz + size - oz) * idz1; else if(idz1 < 0) tz = (bz - oz) * idz1;
-  let t = tx, axis = 0;
-  if(ty < t) { t = ty; axis = 1; }
-  if(tz < t) { t = tz; axis = 2; }
-  st.axis = axis;
-  return t;
-};
-
-const snapHit = (ox, oy, oz, idx1, idy1, idz1, t0) => {
+const snapHit = (ox, oy, oz, idx1, idy1, idz1, t0, tPrev) => {
   let ix = st.vx, iy = st.vy, iz = st.vz;
   for(let k = 0; k < 4; k++) {
-    let tb = -Infinity, axis = 0;
-    if(idx1 !== 0) tb = ((idx1 > 0 ? ix : ix + 1) - ox) * idx1;
-    if(idy1 !== 0) { const ty = ((idy1 > 0 ? iy : iy + 1) - oy) * idy1; if(ty > tb) { tb = ty; axis = 1; } }
-    if(idz1 !== 0) { const tz = ((idz1 > 0 ? iz : iz + 1) - oz) * idz1; if(tz > tb) { tb = tz; axis = 2; } }
+    let tb = ((idx1 > 0 ? ix : ix + 1) - ox) * idx1, axis = 0;
+    const ty = ((idy1 > 0 ? iy : iy + 1) - oy) * idy1; if(ty > tb) { tb = ty; axis = 1; }
+    const tz = ((idz1 > 0 ? iz : iz + 1) - oz) * idz1; if(tz > tb) { tb = tz; axis = 2; }
     st.axis = axis;
     if(tb <= t0 + 1e-9) { st.t = t0; break; }
     st.t = tb;
+    if(k === 0 && tPrev >= 0 && tb <= tPrev + 1e-9) break;
     const nx = ix - (axis === 0 ? (idx1 > 0 ? 1 : -1) : 0);
     const ny = iy - (axis === 1 ? (idy1 > 0 ? 1 : -1) : 0);
     const nz = iz - (axis === 2 ? (idz1 > 0 ? 1 : -1) : 0);
-    if(!inBox(nx, ny, nz)) break;
-    if(voxAt(nx, ny, nz) === 0) break;
+    if(!occFast(nx, ny, nz)) break;
     ix = nx; iy = ny; iz = nz;
   }
   st.vx = ix; st.vy = iy; st.vz = iz;
 };
 
-const clipBox = (ox, oy, oz, dx, dy, dz) => {
-  let t0 = 0, t1 = 1e9, a, b, q;
-  if(Math.abs(dx) < 1e-12) { if(ox < 0 || ox > N) return false; }
-  else { a = -ox / dx; b = (N - ox) / dx; if(a > b) { q = a; a = b; b = q; } if(a > t0) t0 = a; if(b < t1) t1 = b; }
-  if(Math.abs(dy) < 1e-12) { if(oy < 0 || oy > N) return false; }
-  else { a = -oy / dy; b = (N - oy) / dy; if(a > b) { q = a; a = b; b = q; } if(a > t0) t0 = a; if(b < t1) t1 = b; }
-  if(Math.abs(dz) < 1e-12) { if(oz < 0 || oz > N) return false; }
-  else { a = -oz / dz; b = (N - oz) / dz; if(a > b) { q = a; a = b; b = q; } if(a > t0) t0 = a; if(b < t1) t1 = b; }
+const clipBox = (ox, oy, oz, idx1, idy1, idz1) => {
+  let a = -ox * idx1, b = (N - ox) * idx1, t0 = a < b ? a : b, t1 = a < b ? b : a;
+  if(t0 < 0) t0 = 0;
+  a = -oy * idy1; b = (N - oy) * idy1;
+  const y0 = a < b ? a : b, y1 = a < b ? b : a;
+  if(y0 > t0) t0 = y0; if(y1 < t1) t1 = y1;
+  a = -oz * idz1; b = (N - oz) * idz1;
+  const z0 = a < b ? a : b, z1 = a < b ? b : a;
+  if(z0 > t0) t0 = z0; if(z1 < t1) t1 = z1;
   if(t1 <= t0) return false;
-  st.clipT0 = t0 < 0 ? 0 : t0; st.clipT1 = t1;
+  st.clipT0 = t0; st.clipT1 = t1;
   return true;
 };
 
-const trace = (ox, oy, oz, dx, dy, dz, tMax, stopL = 0) => {
-  st.t = 0; st.type = 0;
-  if(!clipBox(ox, oy, oz, dx, dy, dz)) return false;
-  let t = st.clipT0;
-  let t1 = st.clipT1;
-  if(tMax < t1) t1 = tMax;
-  const idx1 = dx !== 0 ? 1 / dx : 0, idy1 = dy !== 0 ? 1 / dy : 0, idz1 = dz !== 0 ? 1 / dz : 0;
-  let L = LMAX;
-  for(let guard = 0; guard < 20000 && t < t1; guard++) {
-    const px = ox + dx * (t + EPS), py = oy + dy * (t + EPS), pz = oz + dz * (t + EPS);
-    if(px < 0 || py < 0 || pz < 0 || px >= N || py >= N || pz >= N) break;
-    const ix = px | 0, iy = py | 0, iz = pz | 0;
-    let v = 0;
-    for(;;) {
-      const n = N >> L;
-      v = L === 0 ? voxAt(ix, iy, iz) : lv[L][((iz >> L) * n + (iy >> L)) * n + (ix >> L)];
-      if(v === 0 || L === stopL) break;
+const finalizeHit = (ox, oy, oz, dx, dy, dz, idx1, idy1, idz1, clipT0, b, ix, iy, iz, t, guard) => {
+  st.t = t; st.vx = ix; st.vy = iy; st.vz = iz;
+  snapHit(ox, oy, oz, idx1, idy1, idz1, clipT0, guard > 0 ? t : -1);
+  const vx = st.vx, vy = st.vy, vz = st.vz;
+  st.type = (((vx ^ ix) | (vy ^ iy) | (vz ^ iz)) >> 4) === 0
+    ? blocks[(b << 12) | ((vz & 15) << 8) | ((vy & 15) << 4) | (vx & 15)]
+    : voxAt(vx, vy, vz);
+  const a = st.axis;
+  if(a === 0) { st.nx = dx > 0 ? -1 : 1; st.ny = 0; st.nz = 0; st.face = dx > 0 ? 0 : 1; }
+  else if(a === 1) { st.nx = 0; st.ny = dy > 0 ? -1 : 1; st.nz = 0; st.face = dy > 0 ? 2 : 3; }
+  else { st.nx = 0; st.ny = 0; st.nz = dz > 0 ? -1 : 1; st.face = dz > 0 ? 4 : 5; }
+  return true;
+};
+
+const tracePrimary = (ox, oy, oz, dx, dy, dz, idx1, idy1, idz1, clipT0, tStart, t1, startL) => {
+  const mx = idx1 > 0 ? -1 : 0, my = idy1 > 0 ? -1 : 0, mz = idz1 > 0 ? -1 : 0;
+  let t = tStart, L = startL;
+
+  for(let guard = 0; guard < 4096 && t < t1; guard++) {
+    const te = t + EPS;
+    const ix = (ox + dx * te) | 0, iy = (oy + dy * te) | 0, iz = (oz + dz * te) | 0;
+    if((ix | iy | iz) < 0 || ix >= N || iy >= N || iz >= N) return false;
+
+    while(L >= 2) {
+      const pL = L + 1, s = LMAX - pL;
+      const m = pyr[POFF[pL] + (((iz >> pL) << (s * 2)) | ((iy >> pL) << s) | (ix >> pL))];
+      if(m === 0) { L = pL < LMAX - 1 ? pL : LMAX - 1; break; }
+      if(((m >>> ((((iz >> L) & 1) << 2) | (((iy >> L) & 1) << 1) | ((ix >> L) & 1))) & 1) === 0) break;
       L--;
     }
-    if(v === 0) {
-      t = exitFast(ox, oy, oz, idx1, idy1, idz1, 1 << L, ix >> L, iy >> L, iz >> L) + EPS;
-      L = Math.min(LMAX, L + 1);
-      continue;
+
+    if(L === 1) {
+      const m1 = pyr[((iz >> 2) << 14) | ((iy >> 2) << 7) | (ix >> 2)];
+      if(m1 === 0) {
+        L = 2;
+      } else if(((m1 >>> ((((iz >> 1) & 1) << 2) | (((iy >> 1) & 1) << 1) | ((ix >> 1) & 1))) & 1) !== 0) {
+        const b = cellB[((iz >> 4) << 10) | ((iy >> 4) << 5) | (ix >> 4)];
+        const m0 = brickOcc[(b << 9) | (((iz & 15) >> 1) << 6) | (((iy & 15) >> 1) << 3) | ((ix & 15) >> 1)];
+        if(((m0 >>> (((iz & 1) << 2) | ((iy & 1) << 1) | (ix & 1))) & 1) !== 0) {
+          return finalizeHit(ox, oy, oz, dx, dy, dz, idx1, idy1, idz1, clipT0, b, ix, iy, iz, t, guard);
+        }
+        L = 0;
+      }
+    } else if(L === 0) {
+      const b = cellB[((iz >> 4) << 10) | ((iy >> 4) << 5) | (ix >> 4)];
+      if(b < 0) {
+        L = 4;
+      } else {
+        const m0 = brickOcc[(b << 9) | (((iz & 15) >> 1) << 6) | (((iy & 15) >> 1) << 3) | ((ix & 15) >> 1)];
+        if(m0 === 0) L = 1;
+        else if(((m0 >>> (((iz & 1) << 2) | ((iy & 1) << 1) | (ix & 1))) & 1) !== 0) {
+          return finalizeHit(ox, oy, oz, dx, dy, dz, idx1, idy1, idz1, clipT0, b, ix, iy, iz, t, guard);
+        }
+      }
     }
-    if(stopL > 0) { st.t = t; return true; }        // грубый луч: нужен только сам факт помехи
-    st.t = t; st.vx = ix; st.vy = iy; st.vz = iz;
-    snapHit(ox, oy, oz, idx1, idy1, idz1, st.clipT0);
-    st.type = voxAt(st.vx, st.vy, st.vz);
-    const a = st.axis;
-    st.nx = a === 0 ? (dx > 0 ? -1 : 1) : 0;
-    st.ny = a === 1 ? (dy > 0 ? -1 : 1) : 0;
-    st.nz = a === 2 ? (dz > 0 ? -1 : 1) : 0;
-    return true;
+
+    const size = 1 << L, mask = -size;
+    const pxExit = (ix & mask) + (size & mx);
+    const pyExit = (iy & mask) + (size & my);
+    const pzExit = (iz & mask) + (size & mz);
+    let tn = (pxExit - ox) * idx1, plane = pxExit;
+    const ty = (pyExit - oy) * idy1; if(ty < tn) { tn = ty; plane = pyExit; }
+    const tz = (pzExit - oz) * idz1; if(tz < tn) { tn = tz; plane = pzExit; }
+    if(plane <= 0 || plane >= N) return false;
+    t = tn;
+    const jumpL = 31 - Math.clz32(plane & -plane);
+    if(jumpL > L) L = jumpL < LMAX - 1 ? jumpL : LMAX - 1;
   }
   return false;
+};
+
+// Одиночный луч для копания/стройки мышью
+const trace = (ox, oy, oz, dx, dy, dz, tMax) => {
+  const rx = dx === 0 ? 1e-12 : dx, ry = dy === 0 ? 1e-12 : dy, rz = dz === 0 ? 1e-12 : dz;
+  const idx1 = 1 / rx, idy1 = 1 / ry, idz1 = 1 / rz;
+  if(!clipBox(ox, oy, oz, idx1, idy1, idz1)) return false;
+  const t1 = tMax < st.clipT1 ? tMax : st.clipT1;
+  return st.clipT0 < t1 && tracePrimary(ox, oy, oz, rx, ry, rz, idx1, idy1, idz1, st.clipT0, st.clipT0, t1, 7);
+};
+
+// Специализированный теневой луч: направление на солнце постоянно весь кадр
+const traceShadow = (ox, oy, oz, sx, sy2, sz, isx, isy, isz, tStart, maxDist, stopL) => {
+  if(ox >= N || oy >= N || oz >= N || ox < 0 || oy < 0 || oz < 0) return false;
+  let t1 = maxDist;
+  const txMax = (N - 1e-4 - ox) * isx; if(txMax < t1) t1 = txMax;
+  const tyMax = (N - 1e-4 - oy) * isy; if(tyMax < t1) t1 = tyMax;
+  const tzMax = (N - 1e-4 - oz) * isz; if(tzMax < t1) t1 = tzMax;
+
+  let t = tStart, L = stopL > 2 ? stopL : 2;
+  for(let guard = 0; guard < 2048 && t < t1; guard++) {
+    const te = t + EPS;
+    const ix = (ox + sx * te) | 0, iy = (oy + sy2 * te) | 0, iz = (oz + sz * te) | 0;
+
+    while(L > stopL && L >= 2) {
+      const pL = L + 1, s = LMAX - pL;
+      const m = pyr[POFF[pL] + (((iz >> pL) << (s * 2)) | ((iy >> pL) << s) | (ix >> pL))];
+      if(m === 0) { L = pL < LMAX - 1 ? pL : LMAX - 1; break; }
+      if(((m >>> ((((iz >> L) & 1) << 2) | (((iy >> L) & 1) << 1) | ((ix >> L) & 1))) & 1) === 0) break;
+      L--;
+    }
+    if(L === stopL && L >= 2) {
+      const pL = L + 1, s = LMAX - pL;
+      const m = pyr[POFF[pL] + (((iz >> pL) << (s * 2)) | ((iy >> pL) << s) | (ix >> pL))];
+      if(((m >>> ((((iz >> L) & 1) << 2) | (((iy >> L) & 1) << 1) | ((ix >> L) & 1))) & 1) !== 0) return true;
+    } else if(L <= 1) {
+      const m1 = pyr[((iz >> 2) << 14) | ((iy >> 2) << 7) | (ix >> 2)];
+      if(m1 === 0) {
+        L = 2 > stopL ? 2 : stopL;
+      } else if(((m1 >>> ((((iz >> 1) & 1) << 2) | (((iy >> 1) & 1) << 1) | ((ix >> 1) & 1))) & 1) !== 0) {
+        if(stopL >= 1) return true;
+        const b = cellB[((iz >> 4) << 10) | ((iy >> 4) << 5) | (ix >> 4)];
+        const m0 = brickOcc[(b << 9) | (((iz & 15) >> 1) << 6) | (((iy & 15) >> 1) << 3) | ((ix & 15) >> 1)];
+        if(((m0 >>> (((iz & 1) << 2) | ((iy & 1) << 1) | (ix & 1))) & 1) !== 0) return true;
+        L = 0;
+      } else {
+        L = 1;
+      }
+    }
+
+    const size = 1 << L, mask = -size;
+    const pxExit = (ix & mask) + size, pyExit = (iy & mask) + size, pzExit = (iz & mask) + size;
+    let tn = (pxExit - ox) * isx, plane = pxExit;
+    const ty = (pyExit - oy) * isy; if(ty < tn) { tn = ty; plane = pyExit; }
+    const tz = (pzExit - oz) * isz; if(tz < tn) { tn = tz; plane = pzExit; }
+    t = tn;
+    const jumpL = 31 - Math.clz32(plane & -plane);
+    if(jumpL > L) L = jumpL < LMAX - 1 ? jumpL : LMAX - 1;
+  }
+  return false;
+};
+
+// Проверка пустоты прямоугольного набора ячеек уровня L >= 1 для пакетной трассировки пучков
+const boxEmptyL = (L, cx0, cx1, cy0, cy1, cz0, cz1) => {
+  if(L === 1) {
+    for(let z = cz0; z <= cz1; z++) for(let y = cy0; y <= cy1; y++) for(let x = cx0; x <= cx1; x++) {
+      const m = pyr[((z >> 1) << 14) | ((y >> 1) << 7) | (x >> 1)];
+      if((m >>> (((z & 1) << 2) | ((y & 1) << 1) | (x & 1))) & 1) return false;
+    }
+    return true;
+  }
+  if(L === 2) {
+    for(let z = cz0; z <= cz1; z++) for(let y = cy0; y <= cy1; y++) {
+      const row = (z << 14) | (y << 7);
+      for(let x = cx0; x <= cx1; x++) if(pyr[row | x] !== 0) return false;
+    }
+    return true;
+  }
+  if(L === 4) {
+    for(let z = cz0; z <= cz1; z++) for(let y = cy0; y <= cy1; y++) {
+      const row = (z << 10) | (y << 5);
+      for(let x = cx0; x <= cx1; x++) if(cellB[row | x] >= 0) return false;
+    }
+    return true;
+  }
+  const pL = L + 1, s = LMAX - pL, off = POFF[pL];
+  for(let z = cz0; z <= cz1; z++) for(let y = cy0; y <= cy1; y++) for(let x = cx0; x <= cx1; x++) {
+    const m = pyr[off + (((z >> 1) << (s * 2)) | ((y >> 1) << s) | (x >> 1))];
+    if((m >>> (((z & 1) << 2) | ((y & 1) << 1) | (x & 1))) & 1) return false;
+  }
+  return true;
+};
+
+// Консервативная трассировка пирамидального пучка лучей (тайлы 12×12 -> 4×4):
+// пропускает воздух и небо сразу для всего тайла без потери субпиксельной точности.
+let beamLevel = 4;
+const traceBeam = (ox, oy, oz, dx0, dx1, dy0, dy1, dz0, dz1, t0Beam, startL, tMaxRaw) => {
+  let t = t0Beam;
+  if(t === 0) {
+    if(ox < 0) { if(dx1 <= 0) return -1; const te = -ox / dx1; if(te > t) t = te; }
+    else if(ox >= N) { if(dx0 >= 0) return -1; const te = (N - ox) / dx0; if(te > t) t = te; }
+    if(oy < 0) { if(dy1 <= 0) return -1; const te = -oy / dy1; if(te > t) t = te; }
+    else if(oy >= N) { if(dy0 >= 0) return -1; const te = (N - oy) / dy0; if(te > t) t = te; }
+    if(oz < 0) { if(dz1 <= 0) return -1; const te = -oz / dz1; if(te > t) t = te; }
+    else if(oz >= N) { if(dz0 >= 0) return -1; const te = (N - oz) / dz0; if(te > t) t = te; }
+  }
+
+  const idxPos = dx1 > 1e-12 ? 1 / dx1 : 0, idxNeg = dx0 < -1e-12 ? 1 / dx0 : 0;
+  const idyPos = dy1 > 1e-12 ? 1 / dy1 : 0, idyNeg = dy0 < -1e-12 ? 1 / dy0 : 0;
+  const idzPos = dz1 > 1e-12 ? 1 / dz1 : 0, idzNeg = dz0 < -1e-12 ? 1 / dz0 : 0;
+
+  let L = startL;
+  for(let step = 0; step < 256; step++) {
+    if(t >= tMaxRaw) return -1;
+    const te = t + 1e-4;
+    let xLo = Math.floor(ox + dx0 * te), xHi = Math.floor(ox + dx1 * te);
+    let yLo = Math.floor(oy + dy0 * te), yHi = Math.floor(oy + dy1 * te);
+    let zLo = Math.floor(oz + dz0 * te), zHi = Math.floor(oz + dz1 * te);
+
+    if(xHi < 0 || xLo >= N || yHi < 0 || yLo >= N || zHi < 0 || zLo >= N) return -1;
+    const partialOut = (xLo < 0 || xHi >= N || yLo < 0 || yHi >= N || zLo < 0 || zHi >= N);
+    if(xLo < 0) xLo = 0; if(xHi >= N) xHi = N - 1;
+    if(yLo < 0) yLo = 0; if(yHi >= N) yHi = N - 1;
+    if(zLo < 0) zLo = 0; if(zHi >= N) zHi = N - 1;
+
+    const span = Math.max(xHi - xLo, yHi - yLo, zHi - zLo);
+    const minL = span < 2 ? 1 : span < 4 ? 2 : span < 8 ? 3 : span < 16 ? 4 : 5;
+    if(L < minL) L = minL;
+
+    while(L > minL && !boxEmptyL(L, xLo >> L, xHi >> L, yLo >> L, yHi >> L, zLo >> L, zHi >> L)) L--;
+
+    const cx0 = xLo >> L, cx1 = xHi >> L, cy0 = yLo >> L, cy1 = yHi >> L, cz0 = zLo >> L, cz1 = zHi >> L;
+    if(!boxEmptyL(L, cx0, cx1, cy0, cy1, cz0, cz1)) {
+      beamLevel = L;
+      return t > 2e-4 ? t - 2e-4 : 0;
+    }
+
+    const bx0 = cx0 << L, bx1 = (cx1 + 1) << L;
+    const by0 = cy0 << L, by1 = (cy1 + 1) << L;
+    const bz0 = cz0 << L, bz1 = (cz1 + 1) << L;
+    let tn = 1e30;
+    if(idxPos !== 0) { const tx = (bx1 - ox) * idxPos; if(tx < tn) tn = tx; }
+    if(idxNeg !== 0) { const tx = (bx0 - ox) * idxNeg; if(tx < tn) tn = tx; }
+    if(idyPos !== 0) { const ty = (by1 - oy) * idyPos; if(ty < tn) tn = ty; }
+    if(idyNeg !== 0) { const ty = (by0 - oy) * idyNeg; if(ty < tn) tn = ty; }
+    if(idzPos !== 0) { const tz = (bz1 - oz) * idzPos; if(tz < tn) tn = tz; }
+    if(idzNeg !== 0) { const tz = (bz0 - oz) * idzNeg; if(tz < tn) tn = tz; }
+
+    if(tn <= t) { beamLevel = L; return t > 2e-4 ? t - 2e-4 : 0; }
+    t = tn;
+    if(!partialOut && L < 6) L++;
+  }
+  beamLevel = L;
+  return t > 2e-4 ? t - 2e-4 : 0;
+};
+
+// Пакетный теневой пучок для тайла 4×4: одним проходом определяет «весь тайл на солнце» (0)
+// или «весь тайл в тени» (1), оставляя попиксельные лучи только на границах полутени (-1).
+let shadowPacketT = 0;
+const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, isz, maxDist, stopL) => {
+  const span = Math.max(ox1 - ox0, oy1 - oy0, oz1 - oz0);
+  if(span > 8 || ox0 < 0 || oy0 < 0 || oz0 < 0 || ox1 >= N || oy1 >= N || oz1 >= N) {
+    shadowPacketT = 0; return -1;
+  }
+
+  let tAllOut = maxDist;
+  const txOut = (N - ox0) * isx; if(txOut < tAllOut) tAllOut = txOut;
+  const tyOut = (N - oy0) * isy; if(tyOut < tAllOut) tAllOut = tyOut;
+  const tzOut = (N - oz0) * isz; if(tzOut < tAllOut) tAllOut = tzOut;
+
+  let tSafeIn = maxDist;
+  const txIn = (N - 1e-4 - ox1) * isx; if(txIn < tSafeIn) tSafeIn = txIn;
+  const tyIn = (N - 1e-4 - oy1) * isy; if(tyIn < tSafeIn) tSafeIn = tyIn;
+  const tzIn = (N - 1e-4 - oz1) * isz; if(tzIn < tSafeIn) tSafeIn = tzIn;
+
+  const baseMinL = stopL >= 2 ? stopL : 1;
+  const minL = span < 2 ? baseMinL : span < 4 ? (baseMinL > 2 ? baseMinL : 2) : (baseMinL > 3 ? baseMinL : 3);
+  let L = minL > 2 ? minL : 2, t = 0;
+
+  for(let step = 0; step < 256; step++) {
+    if(t >= tAllOut) return 0;
+    const te = t + EPS;
+    if(te >= maxDist) return 0;
+
+    let xLo = (ox0 + sx * te) | 0, xHi = (ox1 + sx * te) | 0;
+    let yLo = (oy0 + sy2 * te) | 0, yHi = (oy1 + sy2 * te) | 0;
+    let zLo = (oz0 + sz * te) | 0, zHi = (oz1 + sz * te) | 0;
+
+    if(xLo >= N || yLo >= N || zLo >= N) return 0;
+    if(te < tSafeIn) {
+      if(stopL >= 1 && (xLo >> stopL) === (xHi >> stopL) && (yLo >> stopL) === (yHi >> stopL) && (zLo >> stopL) === (zHi >> stopL)) {
+        const pL = stopL + 1, s = LMAX - pL;
+        const m = pyr[POFF[pL] + (((zLo >> pL) << (s * 2)) | ((yLo >> pL) << s) | (xLo >> pL))];
+        if((m >>> ((((zLo >> stopL) & 1) << 2) | (((yLo >> stopL) & 1) << 1) | ((xLo >> stopL) & 1))) & 1) return 1;
+      } else if((xLo >> 2) === (xHi >> 2) && (yLo >> 2) === (yHi >> 2) && (zLo >> 2) === (zHi >> 2)) {
+        if(stopL >= 1) {
+          if(pyr[((zLo >> 2) << 14) | ((yLo >> 2) << 7) | (xLo >> 2)] === 0xFF) return 1;
+        } else {
+          const b = cellB[((zLo >> 4) << 10) | ((yLo >> 4) << 5) | (xLo >> 4)];
+          if(b >= 0 && brickFull[(b << 6) | (((zLo & 15) >> 2) << 4) | (((yLo & 15) >> 2) << 2) | ((xLo & 15) >> 2)]) return 1;
+        }
+      }
+    }
+
+    if(xHi >= N) xHi = N - 1;
+    if(yHi >= N) yHi = N - 1;
+    if(zHi >= N) zHi = N - 1;
+
+    if(L < minL) L = minL;
+    while(L > minL && !boxEmptyL(L, xLo >> L, xHi >> L, yLo >> L, yHi >> L, zLo >> L, zHi >> L)) L--;
+
+    const cx0 = xLo >> L, cx1 = xHi >> L, cy0 = yLo >> L, cy1 = yHi >> L, cz0 = zLo >> L, cz1 = zHi >> L;
+    if(!boxEmptyL(L, cx0, cx1, cy0, cy1, cz0, cz1)) {
+      if(L === 1 && stopL === 0 && (xHi - xLo) <= 1 && (yHi - yLo) <= 1 && (zHi - zLo) <= 1) {
+        let any0 = false;
+        for(let zz = zLo; zz <= zHi && !any0; zz++)
+          for(let yy = yLo; yy <= yHi && !any0; yy++)
+            for(let xx = xLo; xx <= xHi; xx++)
+              if(occFast(xx, yy, zz)) { any0 = true; break; }
+        if(!any0) {
+          const tn0 = Math.min((xHi + 1 - ox1) * isx, (yHi + 1 - oy1) * isy, (zHi + 1 - oz1) * isz);
+          if(tn0 > t) { t = tn0; continue; }
+        }
+      }
+      shadowPacketT = t > 2e-4 ? t - 2e-4 : 0;
+      return -1;
+    }
+
+    const bx1 = (cx1 + 1) << L, by1 = (cy1 + 1) << L, bz1 = (cz1 + 1) << L;
+    let tn = (bx1 - ox1) * isx;
+    const ty = (by1 - oy1) * isy; if(ty < tn) tn = ty;
+    const tz = (bz1 - oz1) * isz; if(tz < tn) tn = tz;
+    if(tn <= t) { shadowPacketT = t > 2e-4 ? t - 2e-4 : 0; return -1; }
+    t = tn;
+    if(L < 5) L++;
+  }
+  shadowPacketT = t > 2e-4 ? t - 2e-4 : 0;
+  return -1;
 };
 
 // ─────────────────────────── PLAYER ───────────────────────────
@@ -386,10 +747,10 @@ const collides = (x, y, z) => {
   const h = EYE + 0.18;
   for(let dy = 0; dy <= h; dy += 0.45) {
     const yy = y + Math.min(dy, h);
-    if(getVox(Math.floor(x - PLAYER_R), Math.floor(yy), Math.floor(z - PLAYER_R))) return true;
-    if(getVox(Math.floor(x + PLAYER_R), Math.floor(yy), Math.floor(z - PLAYER_R))) return true;
-    if(getVox(Math.floor(x - PLAYER_R), Math.floor(yy), Math.floor(z + PLAYER_R))) return true;
-    if(getVox(Math.floor(x + PLAYER_R), Math.floor(yy), Math.floor(z + PLAYER_R))) return true;
+    if(occFast(Math.floor(x - PLAYER_R), Math.floor(yy), Math.floor(z - PLAYER_R))) return true;
+    if(occFast(Math.floor(x + PLAYER_R), Math.floor(yy), Math.floor(z - PLAYER_R))) return true;
+    if(occFast(Math.floor(x - PLAYER_R), Math.floor(yy), Math.floor(z + PLAYER_R))) return true;
+    if(occFast(Math.floor(x + PLAYER_R), Math.floor(yy), Math.floor(z + PLAYER_R))) return true;
   }
   return false;
 };
@@ -431,25 +792,45 @@ const movePlayer = (dt) => {
 };
 
 // ─────────────────────────── RENDER ───────────────────────────
-const occAt = (x, y, z) => (getVox(x, y, z) !== 0 ? 1 : 0);
 const vAO = (s1, s2, c) => (s1 && s2) ? 0 : (3 - (s1 + s2 + c));
 
-const voxAO = (px, py, pz, nx, ny, nz) => {
-  const e = 0.5;
-  const vx = Math.floor(px - nx * e), vy = Math.floor(py - ny * e), vz = Math.floor(pz - nz * e);
-  const bx = vx + nx, by = vy + ny, bz = vz + nz;
-  let ux, uy, uz, wx2, wy2, wz2, fu, fv;
-  if(nx !== 0) { ux = 0; uy = 1; uz = 0; wx2 = 0; wy2 = 0; wz2 = 1; fu = py - vy; fv = pz - vz; }
-  else if(ny !== 0) { ux = 1; uy = 0; uz = 0; wx2 = 0; wy2 = 0; wz2 = 1; fu = px - vx; fv = pz - vz; }
-  else { ux = 1; uy = 0; uz = 0; wx2 = 0; wy2 = 1; wz2 = 0; fu = px - vx; fv = py - vy; }
-  const sum = occAt(bx - ux, by - uy, bz - uz), sup = occAt(bx + ux, by + uy, bz + uz);
-  const svm = occAt(bx - wx2, by - wy2, bz - wz2), svp = occAt(bx + wx2, by + wy2, bz + wz2);
-  const cmm = occAt(bx - ux - wx2, by - uy - wy2, bz - uz - wz2), cpm = occAt(bx + ux - wx2, by + uy - wy2, bz + uz - wz2);
-  const cmp = occAt(bx - ux + wx2, by - uy + wy2, bz - uz + wz2), cpp = occAt(bx + ux + wx2, by + uy + wy2, bz + uz + wz2);
-  const a00 = vAO(sum, svm, cmm), a10 = vAO(sup, svm, cpm), a01 = vAO(sum, svp, cmp), a11 = vAO(sup, svp, cpp);
-  const ao = ((a00 * (1 - fu) + a10 * fu) * (1 - fv) + (a01 * (1 - fu) + a11 * fu) * fv) / 3;
-  return 1 - (1 - ao) * AO_STRENGTH;
+// L1-кеш углов AO по граням вокселей: 4 угла по 2 бита упакованы в 1 байт (0xFF = открытая грань без AO)
+const AO_MASK = 2047;
+const aoKeys = new Int32Array(AO_MASK + 1);
+const aoVals = new Uint8Array(AO_MASK + 1);
+
+const sampleFaceCorners = (vx, vy, vz, face) => {
+  let bx = vx, by = vy, bz = vz, ux = 0, uy = 0, uz = 0, wx2 = 0, wy2 = 0, wz2 = 0;
+  if(face === 0) { bx--; uy = 1; wz2 = 1; }
+  else if(face === 1) { bx++; uy = 1; wz2 = 1; }
+  else if(face === 2) { by--; ux = 1; wz2 = 1; }
+  else if(face === 3) { by++; ux = 1; wz2 = 1; }
+  else if(face === 4) { bz--; ux = 1; wy2 = 1; }
+  else { bz++; ux = 1; wy2 = 1; }
+
+  const sum = occFast(bx - ux, by - uy, bz - uz), sup = occFast(bx + ux, by + uy, bz + uz);
+  const svm = occFast(bx - wx2, by - wy2, bz - wz2), svp = occFast(bx + wx2, by + wy2, bz + wz2);
+  const cmm = (sum && svm) ? 0 : occFast(bx - ux - wx2, by - uy - wy2, bz - uz - wz2);
+  const cpm = (sup && svm) ? 0 : occFast(bx + ux - wx2, by + uy - wy2, bz + uz - wz2);
+  const cmp = (sum && svp) ? 0 : occFast(bx - ux + wx2, by - uy + wy2, bz - uz + wz2);
+  const cpp = (sup && svp) ? 0 : occFast(bx + ux + wx2, by + uy + wy2, bz + uz + wz2);
+
+  return vAO(sum, svm, cmm) | (vAO(sup, svm, cpm) << 2) | (vAO(sum, svp, cmp) << 4) | (vAO(sup, svp, cpp) << 6);
 };
+
+const FACE_K = new Float64Array(6);
+const FACE_LIT = new Uint8Array(6);
+const NX = [-1, 1, 0, 0, 0, 0], NY = [0, 0, -1, 1, 0, 0], NZ = [0, 0, 0, 0, -1, 1];
+const ANISO = [0.82, 0.82, 0.62, 1.0, 0.9, 0.9];
+
+const tType = new Uint8Array(16);
+const tIdx = new Int32Array(16);
+const tTRaw = new Float64Array(16);
+const tLen2 = new Float64Array(16);
+const tK = new Float64Array(16);
+const tSX = new Float64Array(16);
+const tSY = new Float64Array(16);
+const tSZ = new Float64Array(16);
 
 const cv = document.getElementById('cv');
 const ctx2d = cv.getContext('2d', { alpha: false });
@@ -464,54 +845,252 @@ const resize = () => {
 };
 
 const render = () => {
+  if(AO) aoKeys.fill(-1);
   const fov = Math.tan(FOV_DEG * Math.PI / 360);
   const cy = Math.cos(P.yaw), sy = Math.sin(P.yaw), cp = Math.cos(P.pitch), sp = Math.sin(P.pitch);
   const fxv = cp * sy, fyv = sp, fzv = cp * cy;
   const rxv = cy, rzv = -sy;
   const uxv = -sp * sy, uyv = cp, uzv = -sp * cy;
   const ex = P.x, ey = P.y + EYE, ez = P.z;
+  const camInside = ex > 0 && ex < N && ey > 0 && ey < N && ez > 0 && ez < N;
   const aspect = RW / RH;
+
   const sl = Math.hypot(SUN[0], SUN[1], SUN[2]);
   const sx = SUN[0] / sl, sy2 = SUN[1] / sl, sz = SUN[2] / sl;
-  const fogA = MAX_DIST * FOG_START, fogB = MAX_DIST * FOG_END;
+  const isx = 1 / sx, isy = 1 / sy2, isz = 1 / sz;
+
+  for(let f = 0; f < 6; f++) {
+    const lam = Math.max(0, NX[f] * sx + NY[f] * sy2 + NZ[f] * sz);
+    FACE_K[f] = (AMBIENT + (1 - AMBIENT) * lam) * ANISO[f];
+    FACE_LIT[f] = lam > 0 ? 1 : 0;
+  }
+
+  const fogA = MAX_DIST * FOG_START, fogB = MAX_DIST * FOG_END, invFog = 1 / (fogB - fogA);
+  const fogA2 = fogA * fogA, maxDist2 = MAX_DIST * MAX_DIST;
   const [fr, fg, fb] = FOG_COLOR;
+  const [stR, stG, stB] = SKY_TOP, [shR, shG, shB] = SKY_HOR;
+  const [sunR, sunG, sunB] = SUN_COLOR;
+  const invGlow = 1 / (1 - SUN_GLOW);
+  const aoThird = AO_STRENGTH / 3, aoBase = 1 - AO_STRENGTH;
 
-  for(let py = 0; py < RH; py++) {
-    const v = (1 - 2 * (py + 0.5) / RH) * fov;
-    for(let px = 0; px < RW; px++) {
-      const u = (2 * (px + 0.5) / RW - 1) * fov * aspect;
-      let dx = rxv * u + uxv * v + fxv;
-      let dy = uyv * v + fyv;
-      let dz = rzv * u + uzv * v + fzv;
-      const dl = Math.hypot(dx, dy, dz); dx /= dl; dy /= dl; dz /= dl;
+  const du = (2 * fov * aspect) / RW;
+  const dv = (2 * fov) / RH;
+  const uStart = -fov * aspect + 0.5 * du;
+  const vStart = fov - 0.5 * dv;
+  const drx = rxv * du, drz = rzv * du;
 
-      let r, g, b;
-      if(trace(ex, ey, ez, dx, dy, dz, MAX_DIST)) {
-        const c = PAL[st.type];
-        const ht = st.t, nx = st.nx, ny = st.ny, nz = st.nz;
-        const hx = ex + dx * ht, hy = ey + dy * ht, hz = ez + dz * ht;
-        const lam = Math.max(0, nx * sx + ny * sy2 + nz * sz);
-        let k = AMBIENT + (1 - AMBIENT) * lam;
-        k *= ny > 0 ? 1 : (ny < 0 ? 0.62 : (nx ? 0.82 : 0.9));
-        if(AO) k *= voxAO(hx, hy, hz, nx, ny, nz);
-        // тень: второй луч к солнцу из точки попадания, приподнятой над гранью
-        if(SHADOW && lam > 0 && trace(hx + nx * 0.03, hy + ny * 0.03, hz + nz * 0.03, sx, sy2, sz, SHADOW_DIST, SHADOW_LOD)) k *= SHADOW_DARK;
-        r = c[0] * k; g = c[1] * k; b = c[2] * k;
-        const f = Math.min(1, Math.max(0, (ht - fogA) / (fogB - fogA)));
-        r += (fr - r) * f; g += (fg - g) * f; b += (fb - b) * f;
-      } else {
-        const k = Math.max(0, Math.min(1, dy * 1.6 + 0.15));
-        r = SKY_HOR[0] + (SKY_TOP[0] - SKY_HOR[0]) * k;
-        g = SKY_HOR[1] + (SKY_TOP[1] - SKY_HOR[1]) * k;
-        b = SKY_HOR[2] + (SKY_TOP[2] - SKY_HOR[2]) * k;
-        const hz = Math.max(0, 1 - Math.abs(dy) * 6);
-        r += (fr - r) * hz; g += (fg - g) * hz; b += (fb - b) * hz;
-        // солнце: диск плюс мягкий ореол вокруг него
-        const sd = dx * sx + dy * sy2 + dz * sz;
-        const lit = Math.min(1, (sd > SUN_COS ? 1 : 0) + Math.max(0, (sd - SUN_GLOW) / (1 - SUN_GLOW)) ** 4);
-        if(lit > 0) { r += (SUN_COLOR[0] - r) * lit; g += (SUN_COLOR[1] - g) * lit; b += (SUN_COLOR[2] - b) * lit; }
+  const shadeSkyPixel = (rdx, dyRaw, rdz, len2) => {
+    const invL = 1 / Math.sqrt(len2);
+    const dy = dyRaw * invL;
+    const k = dy * 1.6 + 0.15;
+    const kc = k < 0 ? 0 : k > 1 ? 1 : k;
+    let r = shR + (stR - shR) * kc;
+    let g = shG + (stG - shG) * kc;
+    let b = shB + (stB - shB) * kc;
+    const hz = 1 - (dy < 0 ? -dy : dy) * 6;
+    if(hz > 0) { r += (fr - r) * hz; g += (fg - g) * hz; b += (fb - b) * hz; }
+    const sd = (rdx * sx + dyRaw * sy2 + rdz * sz) * invL;
+    if(sd > SUN_GLOW) {
+      const g2 = (sd - SUN_GLOW) * invGlow, g4 = g2 * g2;
+      let lit = (sd > SUN_COS ? 1 : 0) + g4 * g4;
+      if(lit > 1) lit = 1;
+      r += (sunR - r) * lit; g += (sunG - g) * lit; b += (sunB - b) * lit;
+    }
+    return 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+  };
+
+  const renderSkyTile = (tx, pxEnd, ty, pyEnd) => {
+    const u0 = uStart + tx * du;
+    for(let py = ty; py < pyEnd; py++) {
+      const v = vStart - py * dv;
+      const dyRaw = uyv * v + fyv, dy2 = dyRaw * dyRaw;
+      let rdx = rxv * u0 + uxv * v + fxv;
+      let rdz = rzv * u0 + uzv * v + fzv;
+      let idx = py * RW + tx;
+      for(let px = tx; px < pxEnd; px++, idx++, rdx += drx, rdz += drz) {
+        buf[idx] = shadeSkyPixel(rdx, dyRaw, rdz, rdx * rdx + dy2 + rdz * rdz);
       }
-      buf[py * RW + px] = 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+    }
+  };
+
+  const COARSE = 12, FINE = 4;
+  for(let cy0 = 0; cy0 < RH; cy0 += COARSE) {
+    const cyEnd = cy0 + COARSE < RH ? cy0 + COARSE : RH;
+    const cv0 = vStart - cy0 * dv, cv1 = vStart - (cyEnd - 1) * dv;
+    const cvMinAbs = (cv0 > 0 && cv1 < 0) ? 0 : Math.min(Math.abs(cv0), Math.abs(cv1));
+
+    for(let cx0 = 0; cx0 < RW; cx0 += COARSE) {
+      const cxEnd = cx0 + COARSE < RW ? cx0 + COARSE : RW;
+      const cu0 = uStart + cx0 * du, cu1 = uStart + (cxEnd - 1) * du;
+      const cuMinAbs = (cu0 < 0 && cu1 > 0) ? 0 : Math.min(Math.abs(cu0), Math.abs(cu1));
+      const cMinLen = Math.sqrt(1 + cuMinAbs * cuMinAbs + cvMinAbs * cvMinAbs);
+
+      const cdxA = rxv * cu0 + uxv * cv0 + fxv, cdxB = rxv * cu1 + uxv * cv0 + fxv;
+      const cdxC = rxv * cu0 + uxv * cv1 + fxv, cdxD = rxv * cu1 + uxv * cv1 + fxv;
+      const cdyA = uyv * cv0 + fyv, cdyB = uyv * cv1 + fyv;
+      const cdzA = rzv * cu0 + uzv * cv0 + fzv, cdzB = rzv * cu1 + uzv * cv0 + fzv;
+      const cdzC = rzv * cu0 + uzv * cv1 + fzv, cdzD = rzv * cu1 + uzv * cv1 + fzv;
+
+      const tCoarse = traceBeam(
+        ex, ey, ez,
+        Math.min(cdxA, cdxB, cdxC, cdxD), Math.max(cdxA, cdxB, cdxC, cdxD),
+        cdyA < cdyB ? cdyA : cdyB, cdyA < cdyB ? cdyB : cdyA,
+        Math.min(cdzA, cdzB, cdzC, cdzD), Math.max(cdzA, cdzB, cdzC, cdzD),
+        0, 6, MAX_DIST / cMinLen
+      );
+
+      if(tCoarse < 0) {
+        renderSkyTile(cx0, cxEnd, cy0, cyEnd);
+        continue;
+      }
+      const coarseL = beamLevel;
+
+      for(let ty = cy0; ty < cyEnd; ty += FINE) {
+        const pyEnd = ty + FINE < cyEnd ? ty + FINE : cyEnd;
+        const v0 = vStart - ty * dv, v1 = vStart - (pyEnd - 1) * dv;
+        const vMinAbs = (v0 > 0 && v1 < 0) ? 0 : Math.min(Math.abs(v0), Math.abs(v1));
+
+        for(let tx = cx0; tx < cxEnd; tx += FINE) {
+          const pxEnd = tx + FINE < cxEnd ? tx + FINE : cxEnd;
+          const u0 = uStart + tx * du, u1 = uStart + (pxEnd - 1) * du;
+          const uMinAbs = (u0 < 0 && u1 > 0) ? 0 : Math.min(Math.abs(u0), Math.abs(u1));
+          const minLen = Math.sqrt(1 + uMinAbs * uMinAbs + vMinAbs * vMinAbs);
+          const tMaxTileRaw = MAX_DIST / minLen;
+
+          const dxA = rxv * u0 + uxv * v0 + fxv, dxB = rxv * u1 + uxv * v0 + fxv;
+          const dxC = rxv * u0 + uxv * v1 + fxv, dxD = rxv * u1 + uxv * v1 + fxv;
+          const dyA = uyv * v0 + fyv, dyB = uyv * v1 + fyv;
+          const dzA = rzv * u0 + uzv * v0 + fzv, dzB = rzv * u1 + uzv * v0 + fzv;
+          const dzC = rzv * u0 + uzv * v1 + fzv, dzD = rzv * u1 + uzv * v1 + fzv;
+
+          const tBeam = traceBeam(
+            ex, ey, ez,
+            Math.min(dxA, dxB, dxC, dxD), Math.max(dxA, dxB, dxC, dxD),
+            dyA < dyB ? dyA : dyB, dyA < dyB ? dyB : dyA,
+            Math.min(dzA, dzB, dzC, dzD), Math.max(dzA, dzB, dzC, dzD),
+            tCoarse, coarseL, tMaxTileRaw
+          );
+
+          if(tBeam < 0) {
+            renderSkyTile(tx, pxEnd, ty, pyEnd);
+            continue;
+          }
+
+          const startL = beamLevel;
+          let count = 0;
+          let sox0 = 1e9, sox1 = -1e9, soy0 = 1e9, soy1 = -1e9, soz0 = 1e9, soz1 = -1e9;
+
+          for(let py = ty; py < pyEnd; py++) {
+            const v = vStart - py * dv;
+            const dyRaw0 = uyv * v + fyv;
+            const dyRaw = dyRaw0 === 0 ? 1e-12 : dyRaw0;
+            const dy2 = dyRaw * dyRaw;
+            const idy1 = 1 / dyRaw;
+            const tyBox = camInside ? ((dyRaw > 0 ? N : 0) - ey) * idy1 : 0;
+
+            let rdx0 = rxv * u0 + uxv * v + fxv;
+            let rdz0 = rzv * u0 + uzv * v + fzv;
+            let idx = py * RW + tx;
+
+            for(let px = tx; px < pxEnd; px++, idx++, rdx0 += drx, rdz0 += drz) {
+              const rdx = rdx0 === 0 ? 1e-12 : rdx0;
+              const rdz = rdz0 === 0 ? 1e-12 : rdz0;
+              const len2 = rdx * rdx + dy2 + rdz * rdz;
+              const idx1 = 1 / rdx, idz1 = 1 / rdz;
+
+              let hit = false;
+              if(camInside) {
+                const txBox = ((rdx > 0 ? N : 0) - ex) * idx1;
+                const tzBox = ((rdz > 0 ? N : 0) - ez) * idz1;
+                let t1 = txBox < tyBox ? txBox : tyBox;
+                if(tzBox < t1) t1 = tzBox;
+                if(tMaxTileRaw < t1) t1 = tMaxTileRaw;
+                if(tBeam < t1) {
+                  hit = tracePrimary(ex, ey, ez, rdx, dyRaw, rdz, idx1, idy1, idz1, 0, tBeam, t1, startL);
+                  if(hit && st.t * st.t * len2 > maxDist2) hit = false;
+                }
+              } else if(clipBox(ex, ey, ez, idx1, idy1, idz1)) {
+                const t0 = tBeam > st.clipT0 ? tBeam : st.clipT0;
+                const t1 = tMaxTileRaw < st.clipT1 ? tMaxTileRaw : st.clipT1;
+                if(t0 < t1) {
+                  hit = tracePrimary(ex, ey, ez, rdx, dyRaw, rdz, idx1, idy1, idz1, st.clipT0, t0, t1, startL);
+                  if(hit && st.t * st.t * len2 > maxDist2) hit = false;
+                }
+              }
+
+              if(hit) {
+                const tp = st.type, tRaw = st.t, face = st.face;
+                const hx = ex + rdx * tRaw, hy = ey + dyRaw * tRaw, hz = ez + rdz * tRaw;
+                let k = FACE_K[face];
+
+                if(AO) {
+                  const vx = st.vx, vy = st.vy, vz = st.vz;
+                  const fKey = vx | (vy << 9) | (vz << 18) | (face << 27);
+                  const slot = (Math.imul(fKey, 2654435761) >>> 21) & AO_MASK;
+                  let packed;
+                  if(aoKeys[slot] === fKey) packed = aoVals[slot];
+                  else { packed = sampleFaceCorners(vx, vy, vz, face); aoKeys[slot] = fKey; aoVals[slot] = packed; }
+                  if(packed !== 0xFF) {
+                    let fu, fv;
+                    if(face < 2) { fu = hy - vy; fv = hz - vz; }
+                    else if(face < 4) { fu = hx - vx; fv = hz - vz; }
+                    else { fu = hx - vx; fv = hy - vy; }
+                    const a00 = packed & 3, a10 = (packed >>> 2) & 3, a01 = (packed >>> 4) & 3, a11 = packed >>> 6;
+                    const ao3 = (a00 * (1 - fu) + a10 * fu) * (1 - fv) + (a01 * (1 - fu) + a11 * fu) * fv;
+                    k *= aoBase + ao3 * aoThird;
+                  }
+                }
+
+                if(SHADOW && FACE_LIT[face]) {
+                  const oxS = hx + st.nx * 0.03, oyS = hy + st.ny * 0.03, ozS = hz + st.nz * 0.03;
+                  tType[count] = tp;
+                  tIdx[count] = idx;
+                  tTRaw[count] = tRaw;
+                  tLen2[count] = len2;
+                  tK[count] = k;
+                  tSX[count] = oxS; tSY[count] = oyS; tSZ[count] = ozS;
+                  if(oxS < sox0) sox0 = oxS; if(oxS > sox1) sox1 = oxS;
+                  if(oyS < soy0) soy0 = oyS; if(oyS > soy1) soy1 = oyS;
+                  if(ozS < soz0) soz0 = ozS; if(ozS > soz1) soz1 = ozS;
+                  count++;
+                } else {
+                  let r = PAL_R[tp] * k, g = PAL_G[tp] * k, b = PAL_B[tp] * k;
+                  const dist2 = tRaw * tRaw * len2;
+                  if(dist2 > fogA2) {
+                    let f = (Math.sqrt(dist2) - fogA) * invFog; if(f > 1) f = 1;
+                    r += (fr - r) * f; g += (fg - g) * f; b += (fb - b) * f;
+                  }
+                  buf[idx] = 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+                }
+              } else {
+                buf[idx] = shadeSkyPixel(rdx, dyRaw, rdz, len2);
+              }
+            }
+          }
+
+          if(count > 0) {
+            let pkt = -1, sStart = 0;
+            if(count >= 3) {
+              pkt = traceShadowPacket(sox0, sox1, soy0, soy1, soz0, soz1, sx, sy2, sz, isx, isy, isz, SHADOW_DIST, SHADOW_LOD);
+              sStart = shadowPacketT;
+            }
+            for(let i = 0; i < count; i++) {
+              let k = tK[i];
+              const inSh = pkt === 1 ? true : pkt === 0 ? false
+                : traceShadow(tSX[i], tSY[i], tSZ[i], sx, sy2, sz, isx, isy, isz, sStart, SHADOW_DIST, SHADOW_LOD);
+              if(inSh) k *= SHADOW_DARK;
+              const tp = tType[i], tRaw = tTRaw[i];
+              let r = PAL_R[tp] * k, g = PAL_G[tp] * k, b = PAL_B[tp] * k;
+              const dist2 = tRaw * tRaw * tLen2[i];
+              if(dist2 > fogA2) {
+                let f = (Math.sqrt(dist2) - fogA) * invFog; if(f > 1) f = 1;
+                r += (fr - r) * f; g += (fg - g) * f; b += (fb - b) * f;
+              }
+              buf[tIdx[i]] = 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+            }
+          }
+        }
+      }
     }
   }
   ctx2d.putImageData(img, 0, 0);
@@ -521,11 +1100,18 @@ const render = () => {
   addEventListener('keydown', (e) => {
     keys.add(e.code);
     if(e.code === 'Space') e.preventDefault();
+    if(e.code === 'KeyH') document.body.classList.toggle('clean');
     const n = Number(e.key);
-    if(n >= 1 && n <= MATS) P.mat = n - 1;
+    if(n >= 1 && n <= 9) P.mat = n - 1;
+    else if(e.key === '0') P.mat = 9;
   });
   addEventListener('keyup', (e) => keys.delete(e.code));
-  cv.addEventListener('click', () => { if(document.pointerLockElement !== cv) cv.requestPointerLock(); });
+  addEventListener('wheel', (e) => {
+    P.mat = (P.mat + (e.deltaY > 0 ? 1 : -1) + MATS) % MATS;
+  }, { passive: true });
+  cv.addEventListener('click', () => {
+    if(document.pointerLockElement !== cv) cv.requestPointerLock()?.catch?.(() => {});
+  });
   addEventListener('mousemove', (e) => {
     if(document.pointerLockElement !== cv) return;
     P.yaw += e.movementX * MOUSE_SENS;
@@ -558,9 +1144,12 @@ const render = () => {
     renderMs = renderMs * 0.9 + (performance.now() - t0) * 0.1;
     if(now - hudT > 250) {
       hudT = now;
+      const liveBricks = blockCount - freeB.length;
+      const voxMB = (liveBricks * CELL3 + cellB.byteLength) / 1048576;
+      const accMB = (pyrBytes + liveBricks * (OCC3 + 64)) / 1048576;
       hud.textContent =
-        `${RW}×${RH} · ${(RW * RH)} rays · cube ${N}³ · ${fps |0 } fps · frame ${renderMs.toFixed(1)} ms\n` +
-        `voxels ${(((blockCount - freeB.length) * CELL3 + cellB.byteLength) / 1048576).toFixed(1)} MB · pyramid ${(pyrBytes / 1048576).toFixed(1)} MB\n`
+        `${RW}×${RH} · ${(RW * RH)} rays · cube ${N}³ · ${fps | 0} fps · frame ${renderMs.toFixed(1)} ms\n` +
+        `voxels ${voxMB.toFixed(1)} MB · pyramid ${accMB.toFixed(1)} MB\n`;
     }
     requestAnimationFrame(frame);
   };
@@ -569,6 +1158,7 @@ const render = () => {
     get RES_H() { return RES_H; }, set RES_H(v) { RES_H = v; },
     get FOV_DEG() { return FOV_DEG; }, set FOV_DEG(v) { FOV_DEG = v; },
     get MAX_DIST() { return MAX_DIST; }, set MAX_DIST(v) { MAX_DIST = v; },
+    get AO() { return AO; }, set AO(v) { AO = v; },
     get SHADOW() { return SHADOW; }, set SHADOW(v) { SHADOW = v; },
     get SHADOW_DIST() { return SHADOW_DIST; }, set SHADOW_DIST(v) { SHADOW_DIST = v; },
     get SHADOW_DARK() { return SHADOW_DARK; }, set SHADOW_DARK(v) { SHADOW_DARK = v; },
@@ -578,6 +1168,7 @@ const render = () => {
   pane.addBinding(knobs, 'RES_H', { label: 'resolution', min: 60, max: 400, step: 10 }).on('change', resize);
   pane.addBinding(knobs, 'FOV_DEG', { label: 'fov', min: 40, max: 110, step: 1 });
   pane.addBinding(knobs, 'MAX_DIST', { label: 'far', min: 40, max: N / 2, step: 10 });
+  pane.addBinding(knobs, 'AO', { label: 'ao' });
   pane.addBinding(knobs, 'SHADOW', { label: 'shadows' });
   pane.addBinding(knobs, 'SHADOW_DIST', { label: 'shadow far', min: 8, max: N / 2, step: 8 });
   pane.addBinding(knobs, 'SHADOW_DARK', { label: 'shadow dark', min: 0.1, max: 1, step: 0.05 });
