@@ -47,13 +47,26 @@ const MOUSE_SENS = 0.0022;
 const REACH = M(45);
 const DIG_R = 7;
 
-const SUN = [0.42, 0.82, 0.38];
+const SUN = [0.42, 0.82, 0.38];  // активный источник света/теней (всегда выше горизонта)
+const SUN_DIR = [0.42, 0.82, 0.38];
+const MOON_DIR = [-0.42, -0.82, -0.38];
 const SUN_COLOR = [255, 246, 214];
+const MOON_COLOR = [195, 215, 255];
 const SUN_COS = 0.9985;          // радиус диска: чем ближе к единице, тем мельче
 const SUN_GLOW = 0.96;           // где начинается ореол вокруг него
 const FOG_COLOR = [150, 170, 195];
 const SKY_TOP = [92, 132, 196];
 const SKY_HOR = [186, 206, 226];
+const CLOUD_COLOR = [245, 248, 252];
+const CLOUD_Y = 330;
+
+let DAY_TIME = 10.2;             // время суток в часах (0..24)
+let DAY_CYCLE = true;            // плавный ход дня и ночи
+let CLOUDS = true;
+let worldTime = 0;
+let nightAmt = 0;                // 0 = день, 1 = ночь (для звёзд и светлячков)
+let sunStrength = 1;
+let windOffX = 0, windOffZ = 0;
 
 let RES_H = 160;
 let FOV_DEG = 70;
@@ -375,6 +388,7 @@ const shiftWorld = (dx, dz) => {
     : { x0: 0, z0: from, x1: N, z1: from + CHUNK };
   job.x = job.x0; job.z = job.z0;
   pending.push(job);
+  if(typeof shiftLife === 'function') shiftLife(axis === 0 ? s * CHUNK : 0, axis === 2 ? s * CHUNK : 0);
 };
 
 const pumpPending = (budgetMs) => {
@@ -512,13 +526,14 @@ const trace = (ox, oy, oz, dx, dy, dz, tMax) => {
   return st.clipT0 < t1 && tracePrimary(ox, oy, oz, rx, ry, rz, idx1, idy1, idz1, st.clipT0, st.clipT0, t1, 7);
 };
 
-// Специализированный теневой луч: направление на солнце постоянно весь кадр
+// Специализированный теневой луч: работает для любого азимута солнца/луны (sy2 > 0)
 const traceShadow = (ox, oy, oz, sx, sy2, sz, isx, isy, isz, tStart, maxDist, stopL) => {
   if(ox >= N || oy >= N || oz >= N || ox < 0 || oy < 0 || oz < 0) return false;
+  const smx = sx > 0 ? -1 : 0, smz = sz > 0 ? -1 : 0;
   let t1 = maxDist;
-  const txMax = (N - 1e-4 - ox) * isx; if(txMax < t1) t1 = txMax;
+  const txMax = ((sx > 0 ? N - 1e-4 : 1e-4) - ox) * isx; if(txMax < t1) t1 = txMax;
   const tyMax = (N - 1e-4 - oy) * isy; if(tyMax < t1) t1 = tyMax;
-  const tzMax = (N - 1e-4 - oz) * isz; if(tzMax < t1) t1 = tzMax;
+  const tzMax = ((sz > 0 ? N - 1e-4 : 1e-4) - oz) * isz; if(tzMax < t1) t1 = tzMax;
 
   let t = tStart, L = stopL > 2 ? stopL : 2;
   for(let guard = 0; guard < 2048 && t < t1; guard++) {
@@ -552,7 +567,9 @@ const traceShadow = (ox, oy, oz, sx, sy2, sz, isx, isy, isz, tStart, maxDist, st
     }
 
     const size = 1 << L, mask = -size;
-    const pxExit = (ix & mask) + size, pyExit = (iy & mask) + size, pzExit = (iz & mask) + size;
+    const pxExit = (ix & mask) + (size & smx);
+    const pyExit = (iy & mask) + size;
+    const pzExit = (iz & mask) + (size & smz);
     let tn = (pxExit - ox) * isx, plane = pxExit;
     const ty = (pyExit - oy) * isy; if(ty < tn) { tn = ty; plane = pyExit; }
     const tz = (pzExit - oz) * isz; if(tz < tn) { tn = tz; plane = pzExit; }
@@ -657,8 +674,7 @@ const traceBeam = (ox, oy, oz, dx0, dx1, dy0, dy1, dz0, dz1, t0Beam, startL, tMa
   return t > 2e-4 ? t - 2e-4 : 0;
 };
 
-// Пакетный теневой пучок для тайла 4×4: одним проходом определяет «весь тайл на солнце» (0)
-// или «весь тайл в тени» (1), оставляя попиксельные лучи только на границах полутени (-1).
+// Пакетный теневой пучок для тайла 4×4 (поддерживает любой азимут солнца/луны при sy2 > 0)
 let shadowPacketT = 0;
 const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, isz, maxDist, stopL) => {
   const span = Math.max(ox1 - ox0, oy1 - oy0, oz1 - oz0);
@@ -667,14 +683,14 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
   }
 
   let tAllOut = maxDist;
-  const txOut = (N - ox0) * isx; if(txOut < tAllOut) tAllOut = txOut;
+  const txOut = (sx > 0 ? (N - ox0) : -ox1) * isx; if(txOut < tAllOut) tAllOut = txOut;
   const tyOut = (N - oy0) * isy; if(tyOut < tAllOut) tAllOut = tyOut;
-  const tzOut = (N - oz0) * isz; if(tzOut < tAllOut) tAllOut = tzOut;
+  const tzOut = (sz > 0 ? (N - oz0) : -oz1) * isz; if(tzOut < tAllOut) tAllOut = tzOut;
 
   let tSafeIn = maxDist;
-  const txIn = (N - 1e-4 - ox1) * isx; if(txIn < tSafeIn) tSafeIn = txIn;
+  const txIn = (sx > 0 ? (N - 1e-4 - ox1) : (1e-4 - ox0)) * isx; if(txIn < tSafeIn) tSafeIn = txIn;
   const tyIn = (N - 1e-4 - oy1) * isy; if(tyIn < tSafeIn) tSafeIn = tyIn;
-  const tzIn = (N - 1e-4 - oz1) * isz; if(tzIn < tSafeIn) tSafeIn = tzIn;
+  const tzIn = (sz > 0 ? (N - 1e-4 - oz1) : (1e-4 - oz0)) * isz; if(tzIn < tSafeIn) tSafeIn = tzIn;
 
   const baseMinL = stopL >= 2 ? stopL : 1;
   const minL = span < 2 ? baseMinL : span < 4 ? (baseMinL > 2 ? baseMinL : 2) : (baseMinL > 3 ? baseMinL : 3);
@@ -685,12 +701,12 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
     const te = t + EPS;
     if(te >= maxDist) return 0;
 
-    let xLo = (ox0 + sx * te) | 0, xHi = (ox1 + sx * te) | 0;
-    let yLo = (oy0 + sy2 * te) | 0, yHi = (oy1 + sy2 * te) | 0;
-    let zLo = (oz0 + sz * te) | 0, zHi = (oz1 + sz * te) | 0;
+    let xLo = Math.floor(ox0 + sx * te), xHi = Math.floor(ox1 + sx * te);
+    let yLo = Math.floor(oy0 + sy2 * te), yHi = Math.floor(oy1 + sy2 * te);
+    let zLo = Math.floor(oz0 + sz * te), zHi = Math.floor(oz1 + sz * te);
 
-    if(xLo >= N || yLo >= N || zLo >= N) return 0;
-    if(te < tSafeIn) {
+    if(xHi < 0 || xLo >= N || yLo >= N || zHi < 0 || zLo >= N) return 0;
+    if(te < tSafeIn && xLo >= 0 && xHi < N && yHi < N && zLo >= 0 && zHi < N) {
       if(stopL >= 1 && (xLo >> stopL) === (xHi >> stopL) && (yLo >> stopL) === (yHi >> stopL) && (zLo >> stopL) === (zHi >> stopL)) {
         const pL = stopL + 1, s = LMAX - pL;
         const m = pyr[POFF[pL] + (((zLo >> pL) << (s * 2)) | ((yLo >> pL) << s) | (xLo >> pL))];
@@ -705,9 +721,9 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
       }
     }
 
-    if(xHi >= N) xHi = N - 1;
+    if(xLo < 0) xLo = 0; if(xHi >= N) xHi = N - 1;
     if(yHi >= N) yHi = N - 1;
-    if(zHi >= N) zHi = N - 1;
+    if(zLo < 0) zLo = 0; if(zHi >= N) zHi = N - 1;
 
     if(L < minL) L = minL;
     while(L > minL && !boxEmptyL(L, xLo >> L, xHi >> L, yLo >> L, yHi >> L, zLo >> L, zHi >> L)) L--;
@@ -721,7 +737,10 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
             for(let xx = xLo; xx <= xHi; xx++)
               if(occFast(xx, yy, zz)) { any0 = true; break; }
         if(!any0) {
-          const tn0 = Math.min((xHi + 1 - ox1) * isx, (yHi + 1 - oy1) * isy, (zHi + 1 - oz1) * isz);
+          const tx0 = (sx > 0 ? (xHi + 1 - ox1) : (xLo - ox0)) * isx;
+          const ty0 = (yHi + 1 - oy1) * isy;
+          const tz0 = (sz > 0 ? (zHi + 1 - oz1) : (zLo - oz0)) * isz;
+          const tn0 = Math.min(tx0, ty0, tz0);
           if(tn0 > t) { t = tn0; continue; }
         }
       }
@@ -729,10 +748,12 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
       return -1;
     }
 
-    const bx1 = (cx1 + 1) << L, by1 = (cy1 + 1) << L, bz1 = (cz1 + 1) << L;
-    let tn = (bx1 - ox1) * isx;
-    const ty = (by1 - oy1) * isy; if(ty < tn) tn = ty;
-    const tz = (bz1 - oz1) * isz; if(tz < tn) tn = tz;
+    const txE = (sx > 0 ? (((cx1 + 1) << L) - ox1) : ((cx0 << L) - ox0)) * isx;
+    const tyE = (((cy1 + 1) << L) - oy1) * isy;
+    const tzE = (sz > 0 ? (((cz1 + 1) << L) - oz1) : ((cz0 << L) - oz0)) * isz;
+    let tn = txE;
+    if(tyE < tn) tn = tyE;
+    if(tzE < tn) tn = tzE;
     if(tn <= t) { shadowPacketT = t > 2e-4 ? t - 2e-4 : 0; return -1; }
     t = tn;
     if(L < 5) L++;
@@ -817,26 +838,28 @@ const audio = (() => {
       airBus = new Tone.Volume(-32).connect(master);
       sfxBus = new Tone.Volume(AUDIO.sfxVol).connect(master);
 
+      // Один общий лёгкий реверб + дилей на все 5 музыкальных движков (вместо 5 тяжёлых ConvolverNode!)
+      const sharedRev = new Tone.Reverb({ decay: 4.5, preDelay: 0.04, wet: 0.58 }).connect(waveGate);
+      const sharedDel = new Tone.FeedbackDelay({ delayTime: 0.55, feedback: 0.3, wet: 0.22 }).connect(sharedRev);
+
       // Постоянный тихий воздух/ветер (живёт даже в паузах между волнами музыки)
       const airF = new Tone.Filter({ frequency: 360, type: 'bandpass', Q: 1.3 }).connect(airBus);
       new Tone.LFO({ frequency: 0.07, min: 190, max: 600 }).connect(airF.frequency).start();
       airNoise = new Tone.Noise('pink').connect(airF).start();
 
-      // 1. C418 Felt Piano (фразы + молоточек + лёгкое плёночное вибрато)
+      // 1. C418 Felt Piano (фразы + молоточек + тёплый фильтр)
       eng.felt = (() => {
-        const rev = new Tone.Reverb({ decay: 6.5, preDelay: 0.04, wet: 0.55 }).connect(waveGate);
-        const vib = new Tone.Vibrato({ frequency: 0.35, depth: 0.06, wet: 0.35 }).connect(rev);
-        const lp = new Tone.Filter(1150, 'lowpass', -12).connect(vib);
+        const lp = new Tone.Filter(1150, 'lowpass', -12).connect(sharedRev);
         const piano = new Tone.PolySynth(Tone.Synth, {
-          maxPolyphony: 8, oscillator: { type: 'triangle8' },
-          envelope: { attack: 0.018, decay: 2.1, sustain: 0.08, release: 3.8 },
+          maxPolyphony: 6, oscillator: { type: 'fattriangle', count: 2, spread: 8 },
+          envelope: { attack: 0.018, decay: 2.0, sustain: 0.08, release: 3.2 },
         }).connect(lp);
         const bass = new Tone.PolySynth(Tone.Synth, {
-          maxPolyphony: 4, oscillator: { type: 'sine' },
-          envelope: { attack: 0.12, decay: 3.2, sustain: 0.15, release: 4.5 },
+          maxPolyphony: 3, oscillator: { type: 'sine' },
+          envelope: { attack: 0.12, decay: 3.0, sustain: 0.15, release: 4.0 },
         }).connect(lp);
         bass.volume.value = -5;
-        const hLp = new Tone.Filter(480, 'lowpass').connect(rev);
+        const hLp = new Tone.Filter(480, 'lowpass').connect(sharedRev);
         const ham = new Tone.NoiseSynth({ noise: { type: 'brown' }, envelope: { attack: 0.002, decay: 0.026, sustain: 0, release: 0.01 } }).connect(hLp);
         ham.volume.value = -16;
         const sc = ['C4','D4','E4','G4','A4','C5','D5','E5'];
@@ -871,11 +894,9 @@ const audio = (() => {
         };
       })();
 
-      // 2. Brian Eno Tape Loops (4 независимые петли простой длины, без Transport/TickSource!)
+      // 2. Brian Eno Tape Loops (4 независимые петли простой длины через общий дилей/реверб)
       eng.eno = (() => {
-        const rev = new Tone.Reverb({ decay: 11, preDelay: 0.08, wet: 0.78 }).connect(waveGate);
-        const del = new Tone.FeedbackDelay({ delayTime: 0.75, feedback: 0.35, wet: 0.25 }).connect(rev);
-        const lp = new Tone.Filter(1350, 'lowpass').connect(del);
+        const lp = new Tone.Filter(1300, 'lowpass').connect(sharedDel);
         const sc = ['F2','C3','F3','G3','A3','C4','D4','E4','G4','A4'];
         const periods = [7.3, 11.1, 14.9, 19.7], pans = [-0.65, -0.2, 0.25, 0.7];
         const synths = [], timers = [];
@@ -884,7 +905,7 @@ const audio = (() => {
           const pan = new Tone.Panner(pans[idx]).connect(lp);
           const s = new Tone.Synth({
             oscillator: { type: idx === 0 ? 'sine' : 'fatsine', count: 2, spread: 14 },
-            envelope: { attack: 2.8 + idx * 0.5, decay: 1.5, sustain: 0.7, release: 4.5 },
+            envelope: { attack: 2.6 + idx * 0.4, decay: 1.4, sustain: 0.65, release: 4.0 },
           }).connect(pan);
           s.volume.value = -10 - idx * 1.5;
           synths.push({ s, sec, vn: [sc[idx * 2], sc[idx * 2 + 1], sc[(idx * 2 + 3) % sc.length]], ni: 0 });
@@ -893,16 +914,13 @@ const audio = (() => {
           const id = setTimeout(() => {
             if(!on) return;
             const note = v.vn[v.ni++ % v.vn.length];
-            safeCall(() => v.s.triggerAttackRelease(note, v.sec * 0.55, safeT(v.s), 0.25 + Math.random() * 0.14));
+            safeCall(() => v.s.triggerAttackRelease(note, v.sec * 0.5, safeT(v.s), 0.25 + Math.random() * 0.14));
             sched(v, v.sec * 1000);
           }, delayMs);
           timers.push(id);
         };
         return {
-          start() {
-            on = true;
-            synths.forEach((v, i) => sched(v, i === 0 ? 50 : i * 1400));
-          },
+          start() { on = true; synths.forEach((v, i) => sched(v, i === 0 ? 50 : i * 1400)); },
           stop() {
             on = false;
             timers.forEach(clearTimeout); timers.length = 0;
@@ -911,60 +929,65 @@ const audio = (() => {
         };
       })();
 
-      // 3. Abyssal Cave Drone (биения саб-дрона + резонансный шум + эхо)
+      // 3. Abyssal Cave Drone (осцилляторы включаются ТОЛЬКО пока активен этот движок!)
       eng.dark = (() => {
-        const rev = new Tone.Reverb({ decay: 13, preDelay: 0.1, wet: 0.82 }).connect(waveGate);
-        const lp = new Tone.Filter(580, 'lowpass', -24).connect(rev);
+        const lp = new Tone.Filter(540, 'lowpass', -24).connect(sharedRev);
         const g = new Tone.Gain(0).connect(lp);
-        const s1 = new Tone.Oscillator(55, 'sawtooth').connect(g);
-        const s2 = new Tone.Oscillator(55.45, 'triangle').connect(g);
-        const s3 = new Tone.Oscillator(82.41, 'sine').connect(g);
-        s1.volume.value = -10; s2.volume.value = -8; s3.volume.value = -14;
-        const mg = new Tone.Gain(0).connect(rev);
-        const r1 = new Tone.Filter({ frequency: 164.8, type: 'bandpass', Q: 18 }).connect(mg);
-        const r2 = new Tone.Filter({ frequency: 349.2, type: 'bandpass', Q: 22 }).connect(mg);
-        const cn = new Tone.Noise('brown').connect(r1); cn.connect(r2);
-        const echo = new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 4, envelope: { attack: 0.04, decay: 0.8, sustain: 0, release: 1.5 } }).connect(rev);
+        const mg = new Tone.Gain(0).connect(sharedRev);
+        const r1 = new Tone.Filter({ frequency: 164.8, type: 'bandpass', Q: 16 }).connect(mg);
+        const r2 = new Tone.Filter({ frequency: 349.2, type: 'bandpass', Q: 18 }).connect(mg);
+        const echo = new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 4, envelope: { attack: 0.04, decay: 0.8, sustain: 0, release: 1.5 } }).connect(sharedRev);
         echo.volume.value = -10;
         const hz = [164.81, 174.61, 220, 246.94, 329.63, 349.23];
-        let iv = null, oscOn = false;
+        let iv = null, nodes = null;
         return {
           start() {
-            if(!oscOn) { s1.start(); s2.start(); s3.start(); cn.start(); oscOn = true; }
-            g.gain.rampTo(0.45, 2.2); mg.gain.rampTo(0.75, 2.8);
+            if(!nodes) {
+              const s1 = new Tone.Oscillator(55, 'sawtooth').connect(g);
+              const s2 = new Tone.Oscillator(55.45, 'triangle').connect(g);
+              const s3 = new Tone.Oscillator(82.41, 'sine').connect(g);
+              s1.volume.value = -10; s2.volume.value = -8; s3.volume.value = -14;
+              const cn = new Tone.Noise('brown').connect(r1); cn.connect(r2);
+              s1.start(); s2.start(); s3.start(); cn.start();
+              nodes = [s1, s2, s3, cn];
+            }
+            g.gain.rampTo(0.45, 2.0); mg.gain.rampTo(0.7, 2.4);
             iv = setInterval(() => safeCall(() => {
               r1.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 4.5);
               r2.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 5.5);
               if(Math.random() < 0.45) echo.triggerAttackRelease(['E1','F1','B1'][(Math.random() * 3) | 0], '2n', safeT(echo), 0.24 + Math.random() * 0.2);
             }), 5500);
           },
-          stop() { clearInterval(iv); iv = null; g.gain.rampTo(0, 1.0); mg.gain.rampTo(0, 1.0); },
+          stop() {
+            clearInterval(iv); iv = null;
+            g.gain.rampTo(0, 0.8); mg.gain.rampTo(0, 0.8);
+            const old = nodes; nodes = null;
+            if(old) setTimeout(() => old.forEach((n) => safeCall(() => { n.stop(); n.dispose(); })), 950);
+          },
         };
       })();
 
-      // 4. FEZ Retro Swells (тёплый PWM-синт + хорус + лёгкое насыщение + арпеджио)
+      // 4. FEZ Retro Swells (лёгкий детюн-синт без тяжёлого Chorus/Distortion)
       eng.fez = (() => {
-        const rev = new Tone.Reverb({ decay: 5.5, wet: 0.52 }).connect(waveGate);
-        const del = new Tone.PingPongDelay({ delayTime: 0.375, feedback: 0.42, wet: 0.34 }).connect(rev);
-        const cho = new Tone.Chorus({ frequency: 0.4, delayTime: 3.5, depth: 0.65, wet: 0.5 }).connect(del).start();
-        const sat = new Tone.Distortion(0.16).connect(cho);
-        const lp = new Tone.Filter(950, 'lowpass').connect(sat);
-        new Tone.LFO({ frequency: 0.14, min: 420, max: 1850 }).connect(lp.frequency).start();
+        const lp = new Tone.Filter(1050, 'lowpass').connect(sharedDel);
         const sw = new Tone.PolySynth(Tone.Synth, {
-          maxPolyphony: 6, oscillator: { type: 'pwm', modulationFrequency: 0.35 },
-          envelope: { attack: 1.4, decay: 1.2, sustain: 0.55, release: 3.2 },
+          maxPolyphony: 5, oscillator: { type: 'fatsawtooth', count: 2, spread: 18 },
+          envelope: { attack: 1.4, decay: 1.2, sustain: 0.5, release: 2.8 },
         }).connect(lp);
-        sw.volume.value = -10;
+        sw.volume.value = -12;
         const arp = new Tone.PolySynth(Tone.Synth, {
           maxPolyphony: 4, oscillator: { type: 'square4' },
           envelope: { attack: 0.005, decay: 0.14, sustain: 0, release: 0.2 },
-        }).connect(del);
+        }).connect(sharedDel);
         arp.volume.value = -14;
         const chs = [['D3','A3','F4','C5'], ['C3','G3','E4','A4'], ['G2','D3','B3','F4'], ['A2','E3','C4','G4']];
         let ci = 0, cIv = null, aIv = null;
         return {
           start() {
-            const playCh = () => safeCall(() => sw.triggerAttackRelease(chs[ci++ % chs.length], 5.2, safeT(sw), 0.25));
+            const playCh = () => safeCall(() => {
+              lp.frequency.rampTo(650 + Math.random() * 900, 3.0);
+              sw.triggerAttackRelease(chs[ci++ % chs.length], 5.0, safeT(sw), 0.24);
+            });
             playCh();
             cIv = setInterval(playCh, 6000);
             aIv = setInterval(() => {
@@ -980,38 +1003,41 @@ const audio = (() => {
         };
       })();
 
-      // 5. Shimmer Kalimba (Карплус–Стронг + шиммер октавой вверх)
+      // 5. Shimmer Kalimba (щипок + октавный синт-шиммер вместо тяжёлого PitchShift!)
       eng.shimmer = (() => {
-        const rev = new Tone.Reverb({ decay: 9.5, preDelay: 0.05, wet: 0.72 }).connect(waveGate);
-        const shift = new Tone.PitchShift({ pitch: 12, windowSize: 0.12, feedback: 0.25, wet: 0.45 }).connect(rev);
-        const del = new Tone.PingPongDelay({ delayTime: 0.75, feedback: 0.38, wet: 0.3 }).connect(shift);
-        del.connect(rev);
-        const plk = new Tone.PluckSynth({ attackNoise: 0.9, dampening: 2600, resonance: 0.965, release: 1.8 }).connect(del);
+        const plk = new Tone.PluckSynth({ attackNoise: 0.9, dampening: 2600, resonance: 0.96, release: 1.5 }).connect(sharedDel);
         plk.volume.value = -5;
-        const sub = new Tone.Synth({ oscillator: { type: 'sine' }, envelope: { attack: 2.0, decay: 2.0, sustain: 0.4, release: 4.0 } }).connect(rev);
+        const shim = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 4, oscillator: { type: 'sine' },
+          envelope: { attack: 0.35, decay: 1.6, sustain: 0.1, release: 3.5 },
+        }).connect(sharedRev);
+        shim.volume.value = -14;
+        const sub = new Tone.Synth({ oscillator: { type: 'sine' }, envelope: { attack: 2.0, decay: 2.0, sustain: 0.4, release: 3.5 } }).connect(sharedRev);
         sub.volume.value = -16;
         const sc = SCALES.shimmer;
         let pIv = null, bIv = null, idx = 3;
         return {
           start() {
-            const playSub = () => safeCall(() => sub.triggerAttackRelease(['A2','F2','E2'][(Math.random() * 3) | 0], 6.5, safeT(sub), 0.25));
+            const playSub = () => safeCall(() => sub.triggerAttackRelease(['A2','F2','E2'][(Math.random() * 3) | 0], 6.0, safeT(sub), 0.24));
             playSub();
             bIv = setInterval(playSub, 8000);
             pIv = setInterval(() => {
               if(Math.random() > 0.62) return;
               idx = Math.max(0, Math.min(sc.length - 1, idx + (Math.random() < 0.5 ? -1 : 1) * (Math.random() < 0.6 ? 1 : 2)));
               safeCall(() => {
-                plk.triggerAttack(sc[idx], safeT(plk));
+                const nt = safeT(plk);
+                plk.triggerAttack(sc[idx], nt);
+                shim.triggerAttackRelease(Tone.Frequency(sc[idx]).transpose(12), '2n', nt + 0.08, 0.18);
                 if(Math.random() < 0.32) plk.triggerAttack(sc[Math.min(sc.length - 1, idx + 2)], safeT(plk, 0.18));
               });
             }, 950);
           },
-          stop() { clearInterval(pIv); clearInterval(bIv); pIv = bIv = null; safeCall(() => sub.triggerRelease(safeT(sub))); },
+          stop() { clearInterval(pIv); clearInterval(bIv); pIv = bIv = null; shim.releaseAll(); safeCall(() => sub.triggerRelease(safeT(sub))); },
         };
       })();
 
-      // Процедурные SFX с пещерным ревербом (управляется геометрией мира!)
-      sfxRev = new Tone.Reverb({ decay: 3.0, wet: 0.18 }).connect(sfxBus);
+      // Процедурные SFX с лёгким пещерным ревербом (1.8с вместо 3.0с!)
+      sfxRev = new Tone.Reverb({ decay: 1.8, wet: 0.18 }).connect(sfxBus);
       sfxBand = new Tone.Filter(900, 'bandpass', -12).connect(sfxRev);
       sfxNoise = new Tone.NoiseSynth({ noise: { type: 'brown' }, envelope: { attack: 0.004, decay: 0.08, sustain: 0, release: 0.04 } }).connect(sfxBand);
       sfxThud = new Tone.MembraneSynth({ pitchDecay: 0.04, octaves: 3.5, oscillator: { type: 'sine' }, envelope: { attack: 0.003, decay: 0.14, sustain: 0, release: 0.06 } }).connect(sfxRev);
@@ -1144,6 +1170,161 @@ const audio = (() => {
   };
 })();
 
+// ─────────────────────────── LIFE & SKY ───────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+const lerp3 = (out, a, b, t) => { out[0] = lerp(a[0], b[0], t); out[1] = lerp(a[1], b[1], t); out[2] = lerp(a[2], b[2], t); };
+
+const SKY_KEYS = [
+  { h: 0.0,  top: [10, 16, 36],   hor: [22, 32, 58],   fog: [18, 26, 46],   sun: [170, 200, 255], cld: [58, 72, 108],  amb: 0.24 },
+  { h: 5.5,  top: [32, 36, 74],   hor: [148, 92, 96],  fog: [110, 82, 96],  sun: [255, 166, 112], cld: [195, 140, 130],amb: 0.30 },
+  { h: 7.5,  top: [72, 112, 180], hor: [232, 188, 152],fog: [184, 168, 166],sun: [255, 224, 168], cld: [250, 232, 208],amb: 0.39 },
+  { h: 12.0, top: [92, 132, 196], hor: [186, 206, 226],fog: [150, 170, 195],sun: [255, 246, 214], cld: [246, 248, 252],amb: 0.42 },
+  { h: 16.5, top: [78, 114, 178], hor: [228, 180, 144],fog: [178, 158, 154],sun: [255, 212, 148], cld: [248, 220, 192],amb: 0.38 },
+  { h: 18.5, top: [34, 34, 72],   hor: [196, 98, 74],  fog: [122, 76, 82],  sun: [255, 132, 78],  cld: [212, 128, 108],amb: 0.29 },
+  { h: 20.5, top: [12, 18, 42],   hor: [28, 38, 68],   fog: [22, 30, 52],   sun: [170, 200, 255], cld: [64, 78, 114],  amb: 0.24 },
+  { h: 24.0, top: [10, 16, 36],   hor: [22, 32, 58],   fog: [18, 26, 46],   sun: [170, 200, 255], cld: [58, 72, 108],  amb: 0.24 },
+];
+
+const updateDaySky = (dt) => {
+  worldTime += dt;
+  if(DAY_CYCLE) DAY_TIME = (DAY_TIME + dt * 0.08) % 24; // ~5 минут на полный цикл суток
+  const h = ((DAY_TIME % 24) + 24) % 24;
+  let i = 0;
+  while(i < SKY_KEYS.length - 2 && h > SKY_KEYS[i + 1].h) i++;
+  const a = SKY_KEYS[i], b = SKY_KEYS[i + 1];
+  const t = Math.max(0, Math.min(1, (h - a.h) / Math.max(0.001, b.h - a.h)));
+  lerp3(SKY_TOP, a.top, b.top, t);
+  lerp3(SKY_HOR, a.hor, b.hor, t);
+  lerp3(FOG_COLOR, a.fog, b.fog, t);
+  lerp3(SUN_COLOR, a.sun, b.sun, t);
+  lerp3(CLOUD_COLOR, a.cld, b.cld, t);
+  AMBIENT = lerp(a.amb, b.amb, t);
+
+  // Траектория солнца и луны — обе плавно выходят прямо из-за горизонта
+  const ang = ((h - 6) / 12) * Math.PI;
+  const rawX = Math.cos(ang), rawY = Math.sin(ang) * 0.88, rawZ = 0.36;
+  const rl = Math.hypot(rawX, rawY, rawZ) || 1;
+  SUN_DIR[0] = rawX / rl; SUN_DIR[1] = rawY / rl; SUN_DIR[2] = rawZ / rl;
+  MOON_DIR[0] = -SUN_DIR[0]; MOON_DIR[1] = -SUN_DIR[1]; MOON_DIR[2] = -SUN_DIR[2];
+
+  if(SUN_DIR[1] >= 0) {
+    SUN[0] = SUN_DIR[0]; SUN[1] = Math.max(0.22, SUN_DIR[1]); SUN[2] = SUN_DIR[2];
+    sunStrength = Math.min(1, SUN_DIR[1] / 0.22);
+    nightAmt = 0;
+  } else {
+    SUN[0] = MOON_DIR[0]; SUN[1] = Math.max(0.22, MOON_DIR[1]); SUN[2] = MOON_DIR[2];
+    sunStrength = 0.38 * Math.min(1, MOON_DIR[1] / 0.25);
+    nightAmt = Math.min(1, MOON_DIR[1] / 0.24);
+  }
+  windOffX = worldTime * 7.5;
+  windOffZ = worldTime * 3.2;
+};
+
+// Предрасчитанная таблица облаков 128×128 (64 КБ): 1 чтение из памяти вместо 8 хешей на пиксель!
+const CLOUD_MAP = new Float32Array(128 * 128);
+const INV_CLOUD_CELL = 1 / 24;
+{
+  const tileNoise = (x, z, period, s) => {
+    const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz;
+    const ux = fx * fx * (3 - 2 * fx), uz = fz * fz * (3 - 2 * fz);
+    const x0 = ((ix % period) + period) % period, x1 = (x0 + 1) % period;
+    const z0 = ((iz % period) + period) % period, z1 = (z0 + 1) % period;
+    const a = hash2(x0, z0, s), b = hash2(x1, z0, s), c = hash2(x0, z1, s), d = hash2(x1, z1, s);
+    return (a + (b - a) * ux) * (1 - uz) + (c + (d - c) * ux) * uz;
+  };
+  for(let z = 0; z < 128; z++) for(let x = 0; x < 128; x++) {
+    const n = tileNoise(x * 0.125, z * 0.125, 16, 91) * 0.65 + tileNoise(x * 0.25, z * 0.25, 32, 92) * 0.35;
+    CLOUD_MAP[(z << 7) | x] = n > 0.56 ? Math.min(1, (n - 0.56) * 4.2) : 0;
+  }
+}
+const cloudAt = (wx, wz) => CLOUD_MAP[((((Math.floor((wz + windOffZ) * INV_CLOUD_CELL)) & 127) << 7) | ((Math.floor((wx + windOffX) * INV_CLOUD_CELL)) & 127))];
+
+// Частицы: осколки породы при копании, пыльца/светлячки в воздухе и стайки птиц
+const debris = [];
+const spawnDebris = (cx, cy, cz, typeIdx, count = 28) => {
+  const r = PAL_R[typeIdx] || 150, g = PAL_G[typeIdx] || 140, b = PAL_B[typeIdx] || 125;
+  for(let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 6 + Math.random() * 18;
+    const shade = 0.75 + Math.random() * 0.35;
+    debris.push({
+      x: cx + (Math.random() - 0.5) * 4, y: cy + (Math.random() - 0.5) * 4, z: cz + (Math.random() - 0.5) * 4,
+      vx: Math.cos(a) * sp, vy: 8 + Math.random() * 20, vz: Math.sin(a) * sp,
+      r: Math.min(255, (r * shade) | 0), g: Math.min(255, (g * shade) | 0), b: Math.min(255, (b * shade) | 0),
+      life: 1.4 + Math.random() * 1.4,
+    });
+  }
+  if(debris.length > 180) debris.splice(0, debris.length - 180);
+};
+
+const motes = Array.from({ length: 56 }, () => ({
+  x: N / 2 + (Math.random() - 0.5) * 80,
+  y: GROUND + 8 + Math.random() * 44,
+  z: N / 2 + (Math.random() - 0.5) * 80,
+  ph: Math.random() * Math.PI * 2,
+  sp: 0.7 + Math.random() * 0.9,
+}));
+
+const birds = [];
+for(let f = 0; f < 2; f++) {
+  const cx = N / 2 + (f === 0 ? 48 : -62), cz = N / 2 + (f === 0 ? 54 : -38);
+  const cy = f === 0 ? GROUND + 64 : ISLE_Y + 18;
+  const rad = f === 0 ? 52 : 42, dir = f === 0 ? 1 : -1;
+  for(let i = 0; i < 7; i++) {
+    birds.push({
+      cx, cy: cy + (Math.random() - 0.5) * 14, cz,
+      rad: rad + (Math.random() - 0.5) * 14,
+      ang: (i / 7) * Math.PI * 2 + Math.random() * 0.5,
+      sp: (0.24 + Math.random() * 0.06) * dir,
+      ph: Math.random() * Math.PI * 2,
+      x: cx, y: cy, z: cz,
+    });
+  }
+}
+
+const shiftLife = (dx, dz) => {
+  for(const d of debris) { d.x -= dx; d.z -= dz; }
+  for(const m of motes) { m.x -= dx; m.z -= dz; }
+  for(const b of birds) { b.cx -= dx; b.cz -= dz; b.x -= dx; b.z -= dz; }
+};
+
+const updateLife = (dt) => {
+  // 1. Осколки от копания с гравитацией и отскоком от вокселей
+  for(let i = debris.length - 1; i >= 0; i--) {
+    const d = debris[i];
+    d.life -= dt;
+    if(d.life <= 0) { debris.splice(i, 1); continue; }
+    d.vy -= GRAVITY * dt;
+    const nx = d.x + d.vx * dt, ny = d.y + d.vy * dt, nz = d.z + d.vz * dt;
+    if(occFast(nx | 0, ny | 0, nz | 0)) {
+      if(occFast(d.x | 0, ny | 0, d.z | 0)) { d.vy = -d.vy * 0.32; d.vx *= 0.65; d.vz *= 0.65; }
+      else { d.vx = -d.vx * 0.4; d.vz = -d.vz * 0.4; }
+    } else {
+      d.x = nx; d.y = ny; d.z = nz;
+    }
+  }
+  // 2. Пыльца / светлячки вокруг игрока
+  const span = 44;
+  for(const m of motes) {
+    m.x += (2.4 * m.sp + Math.sin(worldTime * 0.9 + m.ph) * 0.9) * dt;
+    m.y += Math.cos(worldTime * 1.3 + m.ph) * 0.8 * dt;
+    m.z += (1.1 * m.sp + Math.cos(worldTime * 0.8 + m.ph) * 0.9) * dt;
+    if(m.x - P.x > span) m.x -= span * 2; else if(P.x - m.x > span) m.x += span * 2;
+    if(m.z - P.z > span) m.z -= span * 2; else if(P.z - m.z > span) m.z += span * 2;
+    if(m.y - P.y > 26) m.y -= 44; else if(P.y - m.y > 18) m.y += 44;
+  }
+  // 3. Стайки птиц
+  for(const b of birds) {
+    b.ang += b.sp * dt;
+    b.x = b.cx + Math.cos(b.ang) * b.rad;
+    b.z = b.cz + Math.sin(b.ang) * b.rad;
+    b.y = b.cy + Math.sin(worldTime * 1.8 + b.ph) * 3.5;
+    if(Math.hypot(b.cx - P.x, b.cz - P.z) > 190) {
+      b.cx = P.x + (Math.random() - 0.5) * 140;
+      b.cz = P.z + (Math.random() - 0.5) * 140;
+    }
+  }
+};
+
 // ─────────────────────────── PLAYER ───────────────────────────
 const P = { x: N / 2 + 0.5, y: N - 2, z: N / 2 + 0.5, vy: 0, yaw: 0.6, pitch: -0.15, onGround: false, mat: 5 };
 
@@ -1160,7 +1341,7 @@ const collides = (x, y, z) => {
 };
 
 const keys = new Set();
-let stepDist = 0;
+let stepDist = 0, bobPhase = 0, bobAmp = 0, camDip = 0, camDipV = 0;
 const matUnderFeet = () => {
   const v = getVox(Math.floor(P.x), Math.floor(P.y - 0.5), Math.floor(P.z));
   return v > 0 ? (((v - 1) / SHADES) | 0) : 6;
@@ -1196,14 +1377,23 @@ const movePlayer = (dt) => {
   else { if(P.vy < 0) P.onGround = true; P.vy = 0; }
   if(P.y < 1) { P.y = 1; P.vy = 0; P.onGround = true; }
 
+  const moved = Math.hypot(P.x - oldX, P.z - oldZ);
   if(!wasOnGround && P.onGround && prevVy < -M(3.5)) {
-    audio.land(matUnderFeet(), (-prevVy - M(3.5)) / M(14));
+    const impact = Math.min(1, (-prevVy - M(3.5)) / M(14));
+    audio.land(matUnderFeet(), impact);
+    camDipV -= 4.5 + impact * 9.0;
     stepDist = 0;
   } else if(P.onGround) {
-    stepDist += Math.hypot(P.x - oldX, P.z - oldZ);
+    stepDist += moved;
     const stride = running ? M(1.85) : M(1.4);
+    if(moved > 0.001) bobPhase += (moved / stride) * Math.PI;
     if(stepDist >= stride) { stepDist = 0; audio.step(matUnderFeet(), running); }
   }
+  const targetBob = (P.onGround && moved > 0.005) ? (running ? 1.25 : 0.85) : 0;
+  bobAmp += (targetBob - bobAmp) * Math.min(1, dt * 10);
+  // Пружинный присед камеры при приземлении
+  camDipV += (-camDip * 140 - camDipV * 16) * dt;
+  camDip = Math.max(-1.6, Math.min(0.6, camDip + camDipV * dt));
 
   const mid = N / 2, trip = CHUNK * 0.5;
   if(P.x - mid > trip) { shiftWorld(CHUNK, 0); P.x -= CHUNK; }
@@ -1255,7 +1445,7 @@ const tSZ = new Float64Array(16);
 
 const cv = document.getElementById('cv');
 const ctx2d = cv.getContext('2d', { alpha: false });
-let img = null, buf = null, RW = 0, RH = 0;
+let img = null, buf = null, zbuf = null, RW = 0, RH = 0;
 
 const resize = () => {
   RH = RES_H;
@@ -1263,6 +1453,7 @@ const resize = () => {
   cv.width = RW; cv.height = RH;
   img = ctx2d.createImageData(RW, RH);
   buf = new Uint32Array(img.data.buffer);
+  zbuf = new Float32Array(RW * RH);
 };
 
 const render = () => {
@@ -1272,18 +1463,20 @@ const render = () => {
   const fxv = cp * sy, fyv = sp, fzv = cp * cy;
   const rxv = cy, rzv = -sy;
   const uxv = -sp * sy, uyv = cp, uzv = -sp * cy;
-  const ex = P.x, ey = P.y + EYE, ez = P.z;
+  const ex = P.x, ey = P.y + EYE + camDip + Math.sin(bobPhase) * 0.22 * bobAmp, ez = P.z;
   const camInside = ex > 0 && ex < N && ey > 0 && ey < N && ez > 0 && ez < N;
   const aspect = RW / RH;
 
-  const sl = Math.hypot(SUN[0], SUN[1], SUN[2]);
-  const sx = SUN[0] / sl, sy2 = SUN[1] / sl, sz = SUN[2] / sl;
+  const sl = Math.hypot(SUN[0], SUN[1], SUN[2]) || 1;
+  const sx = Math.abs(SUN[0] / sl) < 1e-4 ? 1e-4 : SUN[0] / sl;
+  const sy2 = Math.max(0.06, SUN[1] / sl);
+  const sz = Math.abs(SUN[2] / sl) < 1e-4 ? 1e-4 : SUN[2] / sl;
   const isx = 1 / sx, isy = 1 / sy2, isz = 1 / sz;
 
   for(let f = 0; f < 6; f++) {
-    const lam = Math.max(0, NX[f] * sx + NY[f] * sy2 + NZ[f] * sz);
+    const lam = Math.max(0, NX[f] * sx + NY[f] * sy2 + NZ[f] * sz) * sunStrength;
     FACE_K[f] = (AMBIENT + (1 - AMBIENT) * lam) * ANISO[f];
-    FACE_LIT[f] = lam > 0 ? 1 : 0;
+    FACE_LIT[f] = lam > 0.02 ? 1 : 0;
   }
 
   const fogA = MAX_DIST * FOG_START, fogB = MAX_DIST * FOG_END, invFog = 1 / (fogB - fogA);
@@ -1291,6 +1484,7 @@ const render = () => {
   const [fr, fg, fb] = FOG_COLOR;
   const [stR, stG, stB] = SKY_TOP, [shR, shG, shB] = SKY_HOR;
   const [sunR, sunG, sunB] = SUN_COLOR;
+  const [clR, clG, clB] = CLOUD_COLOR;
   const invGlow = 1 / (1 - SUN_GLOW);
   const aoThird = AO_STRENGTH / 3, aoBase = 1 - AO_STRENGTH;
 
@@ -1302,7 +1496,7 @@ const render = () => {
 
   const shadeSkyPixel = (rdx, dyRaw, rdz, len2) => {
     const invL = 1 / Math.sqrt(len2);
-    const dy = dyRaw * invL;
+    const dx = rdx * invL, dy = dyRaw * invL, dz = rdz * invL;
     const k = dy * 1.6 + 0.15;
     const kc = k < 0 ? 0 : k > 1 ? 1 : k;
     let r = shR + (stR - shR) * kc;
@@ -1310,12 +1504,46 @@ const render = () => {
     let b = shB + (stB - shB) * kc;
     const hz = 1 - (dy < 0 ? -dy : dy) * 6;
     if(hz > 0) { r += (fr - r) * hz; g += (fg - g) * hz; b += (fb - b) * hz; }
-    const sd = (rdx * sx + dyRaw * sy2 + rdz * sz) * invL;
-    if(sd > SUN_GLOW) {
-      const g2 = (sd - SUN_GLOW) * invGlow, g4 = g2 * g2;
-      let lit = (sd > SUN_COS ? 1 : 0) + g4 * g4;
-      if(lit > 1) lit = 1;
-      r += (sunR - r) * lit; g += (sunG - g) * lit; b += (sunB - b) * lit;
+    // Звёзды ночью
+    if(nightAmt > 0.15 && dy > 0.1) {
+      const st = hash2((dx * 160) | 0, (dz * 160 + (dy * 160 | 0) * 31) | 0, 77);
+      if(st > 0.9965) {
+        const tw = nightAmt * (0.55 + 0.45 * Math.sin(worldTime * 3.5 + st * 900)) * Math.min(1, (dy - 0.1) * 4);
+        r += (235 - r) * tw; g += (242 - g) * tw; b += (255 - b) * tw;
+      }
+    }
+    // Солнце и луна рисуются независимо по своим реальным дугам — плавно встают из-за горизонта
+    if(dy > -0.02) {
+      if(SUN_DIR[1] > -0.06) {
+        const sd = dx * SUN_DIR[0] + dy * SUN_DIR[1] + dz * SUN_DIR[2];
+        if(sd > SUN_GLOW) {
+          const g2 = (sd - SUN_GLOW) * invGlow, g4 = g2 * g2;
+          let lit = ((sd > SUN_COS ? 1 : 0) + g4 * g4) * Math.min(1, (dy + 0.02) * 18);
+          if(lit > 1) lit = 1;
+          r += (sunR - r) * lit; g += (sunG - g) * lit; b += (sunB - b) * lit;
+        }
+      }
+      if(MOON_DIR[1] > -0.06) {
+        const md = dx * MOON_DIR[0] + dy * MOON_DIR[1] + dz * MOON_DIR[2];
+        if(md > SUN_GLOW) {
+          const g2 = (md - SUN_GLOW) * invGlow, g4 = g2 * g2;
+          let lit = ((md > 0.9990 ? 0.95 : 0) + g4 * g4 * 0.55) * Math.min(1, (dy + 0.02) * 18);
+          if(lit > 1) lit = 1;
+          r += (MOON_COLOR[0] - r) * lit; g += (MOON_COLOR[1] - g) * lit; b += (MOON_COLOR[2] - b) * lit;
+        }
+      }
+    }
+    // Плывущие пиксельные облака
+    if(CLOUDS && dy > 0.045) {
+      const tc = (CLOUD_Y - ey) / dy;
+      if(tc > 0 && tc < 2400) {
+        const c = cloudAt(wox + ex + dx * tc, woz + ez + dz * tc);
+        if(c > 0) {
+          const fade = Math.max(0, 1 - tc / 2400) * Math.min(1, (dy - 0.045) * 8);
+          const a = c * fade * 0.72;
+          r += (clR - r) * a; g += (clG - g) * a; b += (clB - b) * a;
+        }
+      }
     }
     return 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
   };
@@ -1330,6 +1558,7 @@ const render = () => {
       let idx = py * RW + tx;
       for(let px = tx; px < pxEnd; px++, idx++, rdx += drx, rdz += drz) {
         buf[idx] = shadeSkyPixel(rdx, dyRaw, rdz, rdx * rdx + dy2 + rdz * rdz);
+        zbuf[idx] = 1e9;
       }
     }
   };
@@ -1462,6 +1691,16 @@ const render = () => {
                   }
                 }
 
+                // Ползущие тени от облаков на освещённых гранях
+                if(CLOUDS && FACE_LIT[face]) {
+                  const tcC = (CLOUD_Y - hy) * isy;
+                  if(tcC > 0) {
+                    const cs = cloudAt(wox + hx + sx * tcC, woz + hz + sz * tcC);
+                    if(cs > 0) k *= 1 - cs * 0.26;
+                  }
+                }
+                zbuf[idx] = tRaw;
+
                 if(SHADOW && FACE_LIT[face]) {
                   const oxS = hx + st.nx * 0.03, oyS = hy + st.ny * 0.03, ozS = hz + st.nz * 0.03;
                   tType[count] = tp;
@@ -1485,6 +1724,7 @@ const render = () => {
                 }
               } else {
                 buf[idx] = shadeSkyPixel(rdx, dyRaw, rdz, len2);
+                zbuf[idx] = 1e9;
               }
             }
           }
@@ -1514,6 +1754,55 @@ const render = () => {
       }
     }
   }
+  // Пост-проекция живых 3D-частиц (осколки, пыльца/светлячки, птицы) через Z-буфер
+  const invFov = 1 / fov, invFovA = 1 / (fov * aspect);
+  const plot = (px, py, zc, r, g, b, alpha = 1) => {
+    if(px < 0 || px >= RW || py < 0 || py >= RH) return;
+    const i = py * RW + px;
+    if(zc >= zbuf[i]) return;
+    if(alpha >= 0.99) {
+      buf[i] = 0xFF000000 | ((b | 0) << 16) | ((g | 0) << 8) | (r | 0);
+      zbuf[i] = zc;
+    } else {
+      const bg = buf[i];
+      const br = bg & 255, bg2 = (bg >> 8) & 255, bb = (bg >> 16) & 255;
+      buf[i] = 0xFF000000 | (((bb + (b - bb) * alpha) | 0) << 16) | (((bg2 + (g - bg2) * alpha) | 0) << 8) | ((br + (r - br) * alpha) | 0);
+    }
+  };
+  const proj = (wx, wy, wz) => {
+    const dx = wx - ex, dy = wy - ey, dz = wz - ez;
+    const zc = dx * fxv + dy * fyv + dz * fzv;
+    if(zc < 1.2 || zc > MAX_DIST) return null;
+    const xc = dx * rxv + dz * rzv;
+    const yc = dx * uxv + dy * uyv + dz * uzv;
+    return [((xc / zc * invFovA + 1) * 0.5 * RW) | 0, ((1 - yc / zc * invFov) * 0.5 * RH) | 0, zc];
+  };
+
+  for(const d of debris) {
+    const p = proj(d.x, d.y, d.z);
+    if(!p) continue;
+    const sz = p[2] < 24 ? 2 : 1;
+    for(let oy = 0; oy < sz; oy++) for(let ox = 0; ox < sz; ox++) plot(p[0] + ox, p[1] + oy, p[2], d.r, d.g, d.b, 1);
+  }
+  const mR = nightAmt > 0.3 ? 165 : 248, mG = nightAmt > 0.3 ? 238 : 236, mB = nightAmt > 0.3 ? 210 : 196;
+  for(const m of motes) {
+    const p = proj(m.x, m.y, m.z);
+    if(!p || p[2] > 65) continue;
+    const a = (0.28 + 0.35 * nightAmt) * (1 - p[2] / 65) * (0.65 + 0.35 * Math.sin(worldTime * 2.6 + m.ph));
+    plot(p[0], p[1], p[2], mR, mG, mB, a);
+  }
+  const bR = lerp(32, 16, nightAmt), bG = lerp(38, 22, nightAmt), bB = lerp(48, 36, nightAmt);
+  for(const b of birds) {
+    const p = proj(b.x, b.y, b.z);
+    if(!p) continue;
+    const flap = Math.sin(worldTime * 11 + b.ph) > 0 ? -1 : 1;
+    const f = Math.min(1, Math.max(0, (p[2] - fogA) * invFog));
+    const rr = bR + (fr - bR) * f, gg = bG + (fg - bG) * f, bb = bB + (fb - bB) * f;
+    plot(p[0], p[1], p[2], rr, gg, bb, 0.92);
+    plot(p[0] - 1, p[1] + flap, p[2], rr, gg, bb, 0.85);
+    plot(p[0] + 1, p[1] + flap, p[2], rr, gg, bb, 0.85);
+  }
+
   ctx2d.putImageData(img, 0, 0);
 };
 
@@ -1549,11 +1838,13 @@ const render = () => {
     const dx = cpp * syy, dy = spp, dz = cpp * cyy;
     if(!trace(P.x, P.y + EYE, P.z, dx, dy, dz, REACH)) return;
 
-    const hitMat = st.type > 0 ? (((st.type - 1) / SHADES) | 0) : 6;
+    const hitType = st.type, hitMat = hitType > 0 ? (((hitType - 1) / SHADES) | 0) : 6;
     const px = P.x + dx * st.t, py = P.y + EYE + dy * st.t, pz = P.z + dz * st.t;
     const off = e.button === 0 ? -0.5 : 0.5;
-    sphereEdit(px + st.nx * off, py + st.ny * off, pz + st.nz * off, DIG_R, e.button === 0 ? 0 : base(P.mat) + 1);
-    if(e.button === 0) audio.dig(hitMat); else audio.place(P.mat);
+    const cx = px + st.nx * off, cy = py + st.ny * off, cz = pz + st.nz * off;
+    sphereEdit(cx, cy, cz, DIG_R, e.button === 0 ? 0 : base(P.mat) + 1);
+    if(e.button === 0) { spawnDebris(cx, cy, cz, hitType, 30); audio.dig(hitMat); }
+    else audio.place(P.mat);
   });
   addEventListener('resize', resize);
 
@@ -1578,7 +1869,9 @@ const render = () => {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
     if(dt > 0) fps = fps ? fps * 0.9 + 0.1 / dt : 1 / dt;
+    updateDaySky(dt);
     movePlayer(dt);
+    updateLife(dt);
     pumpPending(LOAD_BUDGET_MS);
     const t0 = performance.now();
     render();
@@ -1600,6 +1893,9 @@ const render = () => {
     get RES_H() { return RES_H; }, set RES_H(v) { RES_H = v; },
     get FOV_DEG() { return FOV_DEG; }, set FOV_DEG(v) { FOV_DEG = v; },
     get MAX_DIST() { return MAX_DIST; }, set MAX_DIST(v) { MAX_DIST = v; },
+    get DAY_TIME() { return DAY_TIME; }, set DAY_TIME(v) { DAY_TIME = v; },
+    get DAY_CYCLE() { return DAY_CYCLE; }, set DAY_CYCLE(v) { DAY_CYCLE = v; },
+    get CLOUDS() { return CLOUDS; }, set CLOUDS(v) { CLOUDS = v; },
     get AO() { return AO; }, set AO(v) { AO = v; },
     get SHADOW() { return SHADOW; }, set SHADOW(v) { SHADOW = v; },
     get SHADOW_DIST() { return SHADOW_DIST; }, set SHADOW_DIST(v) { SHADOW_DIST = v; },
@@ -1610,6 +1906,9 @@ const render = () => {
   pane.addBinding(knobs, 'RES_H', { label: 'resolution', min: 60, max: 400, step: 10 }).on('change', resize);
   pane.addBinding(knobs, 'FOV_DEG', { label: 'fov', min: 40, max: 110, step: 1 });
   pane.addBinding(knobs, 'MAX_DIST', { label: 'far', min: 40, max: N / 2, step: 10 });
+  pane.addBinding(knobs, 'DAY_TIME', { label: 'time', min: 0, max: 24, step: 0.1 });
+  pane.addBinding(knobs, 'DAY_CYCLE', { label: 'day cycle' });
+  pane.addBinding(knobs, 'CLOUDS', { label: 'clouds' });
   pane.addBinding(knobs, 'AO', { label: 'ao' });
   pane.addBinding(knobs, 'SHADOW', { label: 'shadows' });
   pane.addBinding(knobs, 'SHADOW_DIST', { label: 'shadow far', min: 8, max: N / 2, step: 8 });
