@@ -772,6 +772,29 @@ const audio = (() => {
     dark:    ['E2','F2','B2','E3','F3','G3','B3'],
     fez:     ['D3','E3','F3','G3','A3','C4','D4','E4','F4','A4'],
     shimmer: ['A3','B3','C4','E4','F4','A4','B4','C5','E5'],
+    rhodes:  ['C3','D3','E3','G3','B3','C4','D4','E4','G4','A4'],
+    cello:   ['D3','E3','F3','A3','C4','D4','E4','F4','A4'],
+    euclid:  ['G3','A3','B3','D4','E4','G4','A4','B4','D5'],
+    choir:   ['A2','C3','E3','G3','B3','C4','D4','E4','G4'],
+  };
+
+  // Утилиты музыкальной теории: голосоведение (Voice Leading) и Евклидов ритм (Bjorklund)
+  const voiceLead = (prevMidi, root, intervals) => intervals.map((iv) => {
+    const baseM = root + iv;
+    let best = baseM, bestD = 1e9;
+    for(let o = -1; o <= 1; o++) {
+      const cand = baseM + o * 12;
+      if(cand < 45 || cand > 79) continue;
+      let d = 1e9;
+      for(const p of prevMidi) { const ad = Math.abs(p - cand); if(ad < d) d = ad; }
+      if(d < bestD) { bestD = d; best = cand; }
+    }
+    return best;
+  });
+  const euclidPattern = (pulses, steps) => {
+    const out = [];
+    for(let i = 0; i < steps; i++) out.push(Math.floor(((i + 1) * pulses) / steps) > Math.floor((i * pulses) / steps) ? 1 : 0);
+    return out;
   };
 
   // Акустический профиль 14 слоёв породы (0..4 трава/земля, 5..9 песчаник/терракота, 10..13 камень)
@@ -820,10 +843,13 @@ const audio = (() => {
   };
 
   const pickAutoEngine = () => {
-    if(envCave > 0.55) return Math.random() < 0.65 ? 'dark' : 'fez';
-    if(envHigh > 0.5) return Math.random() < 0.55 ? 'shimmer' : 'eno';
-    const pool = ['felt', 'eno', 'fez', 'felt'];
-    return pool[(Math.random() * pool.length) | 0];
+    const pick = (a) => a[(Math.random() * a.length) | 0];
+    if(envCave > 0.55) return pick(['dark', 'cello', 'fez']);
+    if(nightAmt > 0.45) return pick(['choir', 'eno', 'rhodes']);
+    if(envHigh > 0.5) return pick(['shimmer', 'euclid', 'eno']);
+    const h = ((DAY_TIME % 24) + 24) % 24;
+    if((h >= 5 && h <= 8) || (h >= 16.5 && h <= 19.5)) return pick(['cello', 'rhodes', 'felt']);
+    return pick(['felt', 'rhodes', 'euclid', 'eno']);
   };
 
   const init = async () => {
@@ -1033,6 +1059,161 @@ const audio = (() => {
             }, 950);
           },
           stop() { clearInterval(pIv); clearInterval(bIv); pIv = bIv = null; shim.releaseAll(); safeCall(() => sub.triggerRelease(safeT(sub))); },
+        };
+      })();
+
+      // 6. Voice-Led Rhodes (негармоническое электропиано 1× + 3.98× + плавное голосоведение maj9/min9/sus2)
+      eng.rhodes = (() => {
+        const lp = new Tone.Filter(1800, 'lowpass', -12).connect(sharedDel);
+        const body = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 6, oscillator: { type: 'sine' },
+          envelope: { attack: 0.012, decay: 2.6, sustain: 0.12, release: 3.4 },
+        }).connect(lp);
+        const tine = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 6, oscillator: { type: 'triangle' },
+          envelope: { attack: 0.004, decay: 0.28, sustain: 0, release: 0.2 },
+        }).connect(lp);
+        tine.volume.value = -13;
+        const types = [[0, 4, 7, 11, 14], [0, 3, 7, 10, 14], [0, 2, 7, 12], [0, 4, 7, 14]];
+        const roots = [48, 53, 55, 57, 50]; // C3, F3, G3, A3, D3
+        let cur = [52, 55, 59, 62], iv = null, ids = [], on = false;
+        const playChord = () => {
+          if(!on) return;
+          const r = roots[(Math.random() * roots.length) | 0];
+          const ivs = types[(Math.random() * types.length) | 0];
+          cur = voiceLead(cur, r, ivs);
+          cur.forEach((m, k) => {
+            ids.push(setTimeout(() => {
+              if(!on) return;
+              safeCall(() => {
+                const hz = Tone.Frequency(m, 'midi').toFrequency();
+                const nt = safeT(body);
+                body.triggerAttackRelease(hz, 4.2, nt, 0.2 + Math.random() * 0.08);
+                // 3.98× вместо 4.0× даёт живое металлическое биение настоящего Rhodes!
+                tine.triggerAttackRelease(hz * 3.98, 0.22, nt, 0.14);
+              });
+            }, k * (95 + Math.random() * 45)));
+          });
+        };
+        return {
+          start() { on = true; playChord(); iv = setInterval(playChord, 5400); },
+          stop() { on = false; clearInterval(iv); iv = null; ids.forEach(clearTimeout); ids = []; body.releaseAll(); tine.releaseAll(); },
+        };
+      })();
+
+      // 7. Bowed Glass Cello (смычковая виолончель через форманты деки 750/2400 Гц + тонкое трение смычка)
+      eng.cello = (() => {
+        const f1 = new Tone.Filter({ frequency: 750, type: 'peaking', gain: 6, Q: 3 }).connect(sharedRev);
+        const f2 = new Tone.Filter({ frequency: 2400, type: 'peaking', gain: 4, Q: 5 }).connect(f1);
+        const lp = new Tone.Filter(1250, 'lowpass', -12).connect(f2);
+        const bow = new Tone.Synth({
+          oscillator: { type: 'fatsawtooth', count: 2, spread: 10 },
+          envelope: { attack: 2.1, decay: 1.4, sustain: 0.65, release: 3.6 },
+        }).connect(lp);
+        bow.volume.value = -12;
+        const drone = new Tone.Synth({
+          oscillator: { type: 'triangle' },
+          envelope: { attack: 3.0, decay: 2.0, sustain: 0.6, release: 4.5 },
+        }).connect(f1);
+        drone.volume.value = -14;
+        const bowRes = new Tone.Filter({ frequency: 440, type: 'bandpass', Q: 18 }).connect(sharedRev);
+        const friction = new Tone.NoiseSynth({
+          noise: { type: 'white' },
+          envelope: { attack: 1.8, decay: 1.2, sustain: 0.25, release: 2.0 },
+        }).connect(bowRes);
+        friction.volume.value = -24;
+        const notes = ['D3','E3','F3','A3','C4','D4','E4','F4','A4'];
+        let iv = null, dIv = null, idx = 3;
+        return {
+          start() {
+            const playD = () => safeCall(() => drone.triggerAttackRelease(['D2','A1','F2'][(Math.random() * 3) | 0], 8.5, safeT(drone), 0.26));
+            const playB = () => safeCall(() => {
+              idx = Math.max(0, Math.min(notes.length - 1, idx + (Math.random() < 0.5 ? -1 : 1) * (Math.random() < 0.7 ? 1 : 2)));
+              const n = notes[idx], nt = safeT(bow);
+              bow.triggerAttackRelease(n, 4.8, nt, 0.24);
+              bowRes.frequency.rampTo(Tone.Frequency(n).toFrequency() * 2, 1.2);
+              friction.triggerAttackRelease(3.8, safeT(friction), 0.18);
+            });
+            playD(); playB();
+            dIv = setInterval(playD, 9500);
+            iv = setInterval(playB, 6200);
+          },
+          stop() {
+            clearInterval(iv); clearInterval(dIv); iv = dIv = null;
+            safeCall(() => bow.triggerRelease(safeT(bow)));
+            safeCall(() => drone.triggerRelease(safeT(drone)));
+          },
+        };
+      })();
+
+      // 8. Euclidean Marimba (два сдвигающихся евклидовых ритма E(5,13) и E(3,8) в стерео)
+      eng.euclid = (() => {
+        const panL = new Tone.Panner(-0.55).connect(sharedDel);
+        const panR = new Tone.Panner(0.55).connect(sharedDel);
+        const mL = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 4, oscillator: { type: 'sine' },
+          envelope: { attack: 0.004, decay: 0.36, sustain: 0.02, release: 0.6 },
+        }).connect(panL);
+        const mR = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 4, oscillator: { type: 'triangle' },
+          envelope: { attack: 0.004, decay: 0.28, sustain: 0.02, release: 0.5 },
+        }).connect(panR);
+        mL.volume.value = -8; mR.volume.value = -10;
+        const bass = new Tone.Synth({ oscillator: { type: 'sine' }, envelope: { attack: 1.5, decay: 2.0, sustain: 0.4, release: 3.0 } }).connect(sharedRev);
+        bass.volume.value = -15;
+        const patL = euclidPattern(5, 13), patR = euclidPattern(3, 8);
+        const sc = SCALES.euclid;
+        let step = 0, iv = null;
+        return {
+          start() {
+            step = 0;
+            iv = setInterval(() => {
+              const sL = step % patL.length, sR = step % patR.length;
+              if(patL[sL] && Math.random() < 0.82) {
+                const n = sc[(step + sL) % sc.length];
+                safeCall(() => mL.triggerAttackRelease(n, '8n', safeT(mL), 0.22 + Math.random() * 0.12));
+              }
+              if(patR[sR] && Math.random() < 0.78) {
+                const n = sc[(sc.length - 1 - ((step * 2) % sc.length))];
+                safeCall(() => mR.triggerAttackRelease(n, '8n', safeT(mR), 0.18 + Math.random() * 0.1));
+              }
+              if(step % 16 === 0) {
+                safeCall(() => bass.triggerAttackRelease(['G2','E2','C2','D2'][((step / 16) | 0) % 4], 5.0, safeT(bass), 0.25));
+              }
+              step++;
+            }, 340);
+          },
+          stop() { clearInterval(iv); iv = null; mL.releaseAll(); mR.releaseAll(); safeCall(() => bass.triggerRelease(safeT(bass))); },
+        };
+      })();
+
+      // 9. Starlight Choir (вокальный формантный хор с плавным морфингом гласных Оо ↔ Аа ↔ Уу)
+      eng.choir = (() => {
+        const f1 = new Tone.Filter({ frequency: 450, type: 'bandpass', Q: 4.5 }).connect(sharedRev);
+        const f2 = new Tone.Filter({ frequency: 1100, type: 'bandpass', Q: 5.5 }).connect(sharedRev);
+        const mix = new Tone.Gain(0.9);
+        mix.connect(f1); mix.connect(f2);
+        const voices = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 5, oscillator: { type: 'fatsawtooth', count: 2, spread: 16 },
+          envelope: { attack: 3.2, decay: 1.5, sustain: 0.7, release: 4.5 },
+        }).connect(mix);
+        voices.volume.value = -9;
+        // Форманты гласных [F1, F2]: 'oo', 'oh', 'ah', 'eh'
+        const vowels = [[320, 800], [480, 950], [720, 1200], [520, 1750]];
+        const roots = [45, 48, 53, 55]; // A2, C3, F3, G3
+        const types = [[0, 7, 12, 16], [0, 7, 11, 14], [0, 5, 12, 15]];
+        let cur = [52, 57, 60, 64], iv = null, vIdx = 0;
+        const swell = () => safeCall(() => {
+          const vw = vowels[vIdx++ % vowels.length];
+          f1.frequency.rampTo(vw[0], 5.0);
+          f2.frequency.rampTo(vw[1], 5.0);
+          cur = voiceLead(cur, roots[(Math.random() * roots.length) | 0], types[(Math.random() * types.length) | 0]);
+          const notes = cur.map((m) => Tone.Frequency(m, 'midi').toFrequency());
+          voices.triggerAttackRelease(notes, 7.5, safeT(voices), 0.24);
+        });
+        return {
+          start() { swell(); iv = setInterval(swell, 8200); },
+          stop() { clearInterval(iv); iv = null; voices.releaseAll(); },
         };
       })();
 
@@ -1940,6 +2121,10 @@ const render = () => {
       'cave drone': 'dark',
       'fez retro': 'fez',
       'shimmer': 'shimmer',
+      'voice-led rhodes': 'rhodes',
+      'bowed cello': 'cello',
+      'euclid marimba': 'euclid',
+      'starlight choir': 'choir',
       'off': 'off',
     },
   }).on('change', (e) => audio.setMusicMode(e.value));
