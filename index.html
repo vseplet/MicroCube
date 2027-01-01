@@ -1238,6 +1238,15 @@ const INV_CLOUD_CELL = 1 / 24;
   }
 }
 const cloudAt = (wx, wz) => CLOUD_MAP[((((Math.floor((wz + windOffZ) * INV_CLOUD_CELL)) & 127) << 7) | ((Math.floor((wx + windOffX) * INV_CLOUD_CELL)) & 127))];
+// Плавная билинейная выборка из той же LUT для теней на земле — скользят без скачков по сетке 24×24
+const cloudSmooth = (wx, wz) => {
+  const gx = (wx + windOffX) * INV_CLOUD_CELL, gz = (wz + windOffZ) * INV_CLOUD_CELL;
+  const x0 = Math.floor(gx), z0 = Math.floor(gz), fx = gx - x0, fz = gz - z0;
+  const ix0 = x0 & 127, ix1 = (x0 + 1) & 127, iz0 = (z0 & 127) << 7, iz1 = ((z0 + 1) & 127) << 7;
+  const c0 = CLOUD_MAP[iz0 | ix0] + (CLOUD_MAP[iz0 | ix1] - CLOUD_MAP[iz0 | ix0]) * fx;
+  const c1 = CLOUD_MAP[iz1 | ix0] + (CLOUD_MAP[iz1 | ix1] - CLOUD_MAP[iz1 | ix0]) * fx;
+  return c0 + (c1 - c0) * fz;
+};
 
 // Частицы: осколки породы при копании, пыльца/светлячки в воздухе и стайки птиц
 const debris = [];
@@ -1691,12 +1700,12 @@ const render = () => {
                   }
                 }
 
-                // Ползущие тени от облаков на освещённых гранях
+                // Ползущие тени от облаков на освещённых гранях (плавная интерполяция + затухание на горизонте)
                 if(CLOUDS && FACE_LIT[face]) {
                   const tcC = (CLOUD_Y - hy) * isy;
                   if(tcC > 0) {
-                    const cs = cloudAt(wox + hx + sx * tcC, woz + hz + sz * tcC);
-                    if(cs > 0) k *= 1 - cs * 0.26;
+                    const cs = cloudSmooth(wox + hx + sx * tcC, woz + hz + sz * tcC);
+                    if(cs > 0) k *= 1 - cs * 0.26 * sunStrength;
                   }
                 }
                 zbuf[idx] = tRaw;
