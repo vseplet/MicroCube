@@ -1439,11 +1439,13 @@ const sampleFaceCorners = (vx, vy, vz, face) => {
 };
 
 const FACE_K = new Float64Array(6);
+const FACE_SH = new Float64Array(6);
 const FACE_LIT = new Uint8Array(6);
 const NX = [-1, 1, 0, 0, 0, 0], NY = [0, 0, -1, 1, 0, 0], NZ = [0, 0, 0, 0, -1, 1];
 const ANISO = [0.82, 0.82, 0.62, 1.0, 0.9, 0.9];
 
 const tType = new Uint8Array(16);
+const tFace = new Uint8Array(16);
 const tIdx = new Int32Array(16);
 const tTRaw = new Float64Array(16);
 const tLen2 = new Float64Array(16);
@@ -1485,7 +1487,9 @@ const render = () => {
   for(let f = 0; f < 6; f++) {
     const lam = Math.max(0, NX[f] * sx + NY[f] * sy2 + NZ[f] * sz) * sunStrength;
     FACE_K[f] = (AMBIENT + (1 - AMBIENT) * lam) * ANISO[f];
-    FACE_LIT[f] = lam > 0.02 ? 1 : 0;
+    // Плавное ослабление тени к 1.0 при скользящем угле или закате/восходе — ноль резких скачков!
+    FACE_SH[f] = 1 - (1 - SHADOW_DARK) * Math.min(1, lam * 4);
+    FACE_LIT[f] = lam > 0.005 ? 1 : 0;
   }
 
   const fogA = MAX_DIST * FOG_START, fogB = MAX_DIST * FOG_END, invFog = 1 / (fogB - fogA);
@@ -1713,6 +1717,7 @@ const render = () => {
                 if(SHADOW && FACE_LIT[face]) {
                   const oxS = hx + st.nx * 0.03, oyS = hy + st.ny * 0.03, ozS = hz + st.nz * 0.03;
                   tType[count] = tp;
+                  tFace[count] = face;
                   tIdx[count] = idx;
                   tTRaw[count] = tRaw;
                   tLen2[count] = len2;
@@ -1748,7 +1753,7 @@ const render = () => {
               let k = tK[i];
               const inSh = pkt === 1 ? true : pkt === 0 ? false
                 : traceShadow(tSX[i], tSY[i], tSZ[i], sx, sy2, sz, isx, isy, isz, sStart, SHADOW_DIST, SHADOW_LOD);
-              if(inSh) k *= SHADOW_DARK;
+              if(inSh) k *= FACE_SH[tFace[i]];
               const tp = tType[i], tRaw = tTRaw[i];
               let r = PAL_R[tp] * k, g = PAL_G[tp] * k, b = PAL_B[tp] * k;
               const dist2 = tRaw * tRaw * tLen2[i];
