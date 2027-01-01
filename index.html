@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>MicroCube @vseplet</title>
+<script src="https://cdn.jsdelivr.net/npm/tone@14.7.77/build/Tone.js"></script>
 <style>
   html, body { margin: 0; height: 100%; background: #0a0c10; color: #dfe6f2; font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
   #cv { display: block; width: 100vw; height: 100vh; image-rendering: pixelated; cursor: crosshair; }
@@ -740,6 +741,368 @@ const traceShadowPacket = (ox0, ox1, oy0, oy1, oz0, oz1, sx, sy2, sz, isx, isy, 
   return -1;
 };
 
+// ─────────────────────────── AUDIO ───────────────────────────
+const AUDIO = { enabled: true, musicMode: 'auto', musicVol: -6, sfxVol: -4, harmonicBuild: true };
+
+const audio = (() => {
+  const SCALES = {
+    felt:    ['C3','D3','E3','G3','A3','C4','D4','E4','G4','A4'],
+    eno:     ['F3','G3','A3','B3','C4','D4','E4','F4','G4','A4'],
+    dark:    ['E2','F2','B2','E3','F3','G3','B3'],
+    fez:     ['D3','E3','F3','G3','A3','C4','D4','E4','F4','A4'],
+    shimmer: ['A3','B3','C4','E4','F4','A4','B4','C5','E5'],
+  };
+
+  // Акустический профиль 14 слоёв породы (0..4 трава/земля, 5..9 песчаник/терракота, 10..13 камень)
+  const matProfile = (m) => {
+    const u = Math.max(0, Math.min(13, m | 0)) / 13;
+    if(u < 0.35) return { stepF: 540 + u * 400, digF: 95 + u * 40, placeF: 220 + u * 90, q: 1.3, noise: 'brown' };
+    if(u < 0.72) return { stepF: 1050 + u * 700, digF: 135 + u * 40, placeF: 310 + u * 110, q: 1.7, noise: 'pink' };
+    return { stepF: 1350 + u * 600, digF: 155 + u * 50, placeF: 390 + u * 140, q: 2.9, noise: 'brown' };
+  };
+
+  let ready = false, starting = false, footSide = 1;
+  let master, musicBus, waveGate, airBus, sfxBus, sfxRev, airNoise, sfxBand, sfxNoise, sfxThud, sfxPop;
+  let curEng = 'felt', waveOn = false, phaseLeft = 4, envCave = 0, envHigh = 0;
+  const eng = {};
+
+  const stopAllEng = () => Object.values(eng).forEach((e) => e.stop());
+
+  const startEng = (id) => {
+    if(!ready || !AUDIO.enabled || AUDIO.musicMode === 'off') return;
+    stopAllEng();
+    curEng = id;
+    waveGate.gain.cancelScheduledValues(Tone.now());
+    waveGate.gain.rampTo(1, 1.8);
+    eng[id].start();
+    waveOn = true;
+  };
+
+  const fadeSilence = () => {
+    if(!ready) return;
+    waveOn = false;
+    waveGate.gain.cancelScheduledValues(Tone.now());
+    waveGate.gain.rampTo(0, 2.8);
+    setTimeout(() => { if(!waveOn) stopAllEng(); }, 2900);
+  };
+
+  const pickAutoEngine = () => {
+    if(envCave > 0.55) return Math.random() < 0.65 ? 'dark' : 'fez';
+    if(envHigh > 0.5) return Math.random() < 0.55 ? 'shimmer' : 'eno';
+    const pool = ['felt', 'eno', 'fez', 'felt'];
+    return pool[(Math.random() * pool.length) | 0];
+  };
+
+  const init = async () => {
+    if(ready || starting || typeof Tone === 'undefined') return;
+    starting = true;
+    try {
+      await Tone.start();
+      const lim = new Tone.Limiter(-1.5).toDestination();
+      master = new Tone.Gain(AUDIO.enabled ? 1 : 0).connect(lim);
+      musicBus = new Tone.Volume(AUDIO.musicVol).connect(master);
+      waveGate = new Tone.Gain(0).connect(musicBus);
+      airBus = new Tone.Volume(-32).connect(master);
+      sfxBus = new Tone.Volume(AUDIO.sfxVol).connect(master);
+
+      // Постоянный тихий воздух/ветер (живёт даже в паузах между волнами музыки)
+      const airF = new Tone.Filter({ frequency: 360, type: 'bandpass', Q: 1.3 }).connect(airBus);
+      new Tone.LFO({ frequency: 0.07, min: 190, max: 600 }).connect(airF.frequency).start();
+      airNoise = new Tone.Noise('pink').connect(airF).start();
+
+      // 1. C418 Felt Piano (фразы + молоточек + лёгкое плёночное вибрато)
+      eng.felt = (() => {
+        const rev = new Tone.Reverb({ decay: 6.5, preDelay: 0.04, wet: 0.55 }).connect(waveGate);
+        const vib = new Tone.Vibrato({ frequency: 0.35, depth: 0.06, wet: 0.35 }).connect(rev);
+        const lp = new Tone.Filter(1150, 'lowpass', -12).connect(vib);
+        const piano = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 8, oscillator: { type: 'triangle8' },
+          envelope: { attack: 0.018, decay: 2.1, sustain: 0.08, release: 3.8 },
+        }).connect(lp);
+        const bass = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 4, oscillator: { type: 'sine' },
+          envelope: { attack: 0.12, decay: 3.2, sustain: 0.15, release: 4.5 },
+        }).connect(lp);
+        bass.volume.value = -5;
+        const hLp = new Tone.Filter(480, 'lowpass').connect(rev);
+        const ham = new Tone.NoiseSynth({ noise: { type: 'brown' }, envelope: { attack: 0.002, decay: 0.026, sustain: 0, release: 0.01 } }).connect(hLp);
+        ham.volume.value = -16;
+        const sc = ['C4','D4','E4','G4','A4','C5','D5','E5'];
+        const roots = [['C2','G2'], ['A1','E2'], ['F1','C2'], ['G1','D2']];
+        const motifs = [[0, 2, 4, 2], [4, 3, 2, 0], [2, 4, 5, 4, 2], [0, 4, 3, 1], [5, 4, 2, 3, 0]];
+        let timer = null, on = false, ids = [];
+        const phrase = () => {
+          if(!on) return;
+          const m = motifs[(Math.random() * motifs.length) | 0];
+          const r = roots[(Math.random() * roots.length) | 0];
+          const tr = Math.random() < 0.35 ? 1 : 0;
+          bass.triggerAttackRelease(r, '1n', Tone.now() + 0.05, 0.28);
+          let t = 0.25;
+          m.forEach((deg, idx) => {
+            const note = sc[Math.min(sc.length - 1, deg + tr)];
+            const vel = 0.22 + Math.random() * 0.15 + (idx === 0 ? 0.05 : 0);
+            ids.push(setTimeout(() => {
+              if(!on) return;
+              const nt = Tone.now();
+              piano.triggerAttackRelease(note, '2n', nt, vel);
+              ham.triggerAttackRelease(0.02, nt, vel * 0.5);
+            }, t * 1000));
+            t += (idx === 1 ? 1.25 : 0.72) + (Math.random() * 0.24 - 0.08);
+          });
+          timer = setTimeout(phrase, (t + 3.4 + Math.random() * 3.0) * 1000);
+        };
+        return {
+          start() { on = true; phrase(); },
+          stop() { on = false; clearTimeout(timer); ids.forEach(clearTimeout); ids = []; piano.releaseAll(); bass.releaseAll(); },
+        };
+      })();
+
+      // 2. Brian Eno Tape Loops (4 независимые петли простой длины)
+      eng.eno = (() => {
+        const rev = new Tone.Reverb({ decay: 11, preDelay: 0.08, wet: 0.78 }).connect(waveGate);
+        const del = new Tone.FeedbackDelay({ delayTime: '2n.', feedback: 0.35, wet: 0.25 }).connect(rev);
+        const lp = new Tone.Filter(1350, 'lowpass').connect(del);
+        const sc = ['F2','C3','F3','G3','A3','C4','D4','E4','G4','A4'];
+        const periods = [7.3, 11.1, 14.9, 19.7], pans = [-0.65, -0.2, 0.25, 0.7];
+        const loops = [], synths = [];
+        periods.forEach((sec, idx) => {
+          const pan = new Tone.Panner(pans[idx]).connect(lp);
+          const s = new Tone.Synth({
+            oscillator: { type: idx === 0 ? 'sine' : 'fatsine', count: 2, spread: 14 },
+            envelope: { attack: 2.8 + idx * 0.5, decay: 1.5, sustain: 0.7, release: 4.5 },
+          }).connect(pan);
+          s.volume.value = -10 - idx * 1.5;
+          synths.push(s);
+          const vn = [sc[idx * 2], sc[idx * 2 + 1], sc[(idx * 2 + 3) % sc.length]];
+          let ni = 0;
+          loops.push(new Tone.Loop((time) => s.triggerAttackRelease(vn[ni++ % vn.length], sec * 0.55, time, 0.25 + Math.random() * 0.14), sec));
+        });
+        return {
+          start() {
+            loops.forEach((l, i) => l.start(`+${i * 1.4}`));
+            synths[0].triggerAttackRelease('F2', 5, Tone.now() + 0.05, 0.26);
+            synths[1].triggerAttackRelease('C4', 4, Tone.now() + 0.5, 0.2);
+          },
+          stop() { loops.forEach((l) => l.stop()); synths.forEach((s) => s.triggerRelease()); },
+        };
+      })();
+
+      // 3. Abyssal Cave Drone (биения саб-дрона + резонансный шум + эхо)
+      eng.dark = (() => {
+        const rev = new Tone.Reverb({ decay: 13, preDelay: 0.1, wet: 0.82 }).connect(waveGate);
+        const lp = new Tone.Filter(580, 'lowpass', -24).connect(rev);
+        const g = new Tone.Gain(0).connect(lp);
+        const s1 = new Tone.Oscillator(55, 'sawtooth').connect(g);
+        const s2 = new Tone.Oscillator(55.45, 'triangle').connect(g);
+        const s3 = new Tone.Oscillator(82.41, 'sine').connect(g);
+        s1.volume.value = -10; s2.volume.value = -8; s3.volume.value = -14;
+        const mg = new Tone.Gain(0).connect(rev);
+        const r1 = new Tone.Filter({ frequency: 164.8, type: 'bandpass', Q: 18 }).connect(mg);
+        const r2 = new Tone.Filter({ frequency: 349.2, type: 'bandpass', Q: 22 }).connect(mg);
+        const cn = new Tone.Noise('brown').connect(r1); cn.connect(r2);
+        const echo = new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 4, envelope: { attack: 0.04, decay: 0.8, sustain: 0, release: 1.5 } }).connect(rev);
+        echo.volume.value = -10;
+        const hz = [164.81, 174.61, 220, 246.94, 329.63, 349.23];
+        let lpLoop = null, oscOn = false;
+        return {
+          start() {
+            if(!oscOn) { s1.start(); s2.start(); s3.start(); cn.start(); oscOn = true; }
+            g.gain.rampTo(0.45, 2.2); mg.gain.rampTo(0.75, 2.8);
+            lpLoop = new Tone.Loop((time) => {
+              r1.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 4.5);
+              r2.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 5.5);
+              if(Math.random() < 0.45) echo.triggerAttackRelease(['E1','F1','B1'][(Math.random() * 3) | 0], '2n', time, 0.24 + Math.random() * 0.2);
+            }, 5.5).start(0);
+          },
+          stop() { if(lpLoop) { lpLoop.stop(); lpLoop.dispose(); lpLoop = null; } g.gain.rampTo(0, 1.0); mg.gain.rampTo(0, 1.0); },
+        };
+      })();
+
+      // 4. FEZ Retro Swells (тёплый PWM-синт + хорус + лёгкое насыщение + арпеджио)
+      eng.fez = (() => {
+        const rev = new Tone.Reverb({ decay: 5.5, wet: 0.52 }).connect(waveGate);
+        const del = new Tone.PingPongDelay({ delayTime: '8n.', feedback: 0.42, wet: 0.34 }).connect(rev);
+        const cho = new Tone.Chorus({ frequency: 0.4, delayTime: 3.5, depth: 0.65, wet: 0.5 }).connect(del).start();
+        const sat = new Tone.Distortion(0.16).connect(cho);
+        const lp = new Tone.Filter(950, 'lowpass').connect(sat);
+        new Tone.LFO({ frequency: 0.14, min: 420, max: 1850 }).connect(lp.frequency).start();
+        const sw = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 6, oscillator: { type: 'pwm', modulationFrequency: 0.35 },
+          envelope: { attack: 1.4, decay: 1.2, sustain: 0.55, release: 3.2 },
+        }).connect(lp);
+        sw.volume.value = -10;
+        const arp = new Tone.Synth({ oscillator: { type: 'square4' }, envelope: { attack: 0.005, decay: 0.14, sustain: 0, release: 0.2 } }).connect(del);
+        arp.volume.value = -14;
+        const chs = [['D3','A3','F4','C5'], ['C3','G3','E4','A4'], ['G2','D3','B3','F4'], ['A2','E3','C4','G4']];
+        let ci = 0, cL = null, aL = null;
+        return {
+          start() {
+            cL = new Tone.Loop((time) => sw.triggerAttackRelease(chs[ci++ % chs.length], 5.2, time, 0.25), 6.0).start(0);
+            aL = new Tone.Loop((time) => {
+              if(Math.random() > 0.5) return;
+              const ch = chs[(ci - 1 + chs.length) % chs.length];
+              (Math.random() < 0.5 ? [1, 2, 3] : [3, 2, 1]).forEach((k, step) => arp.triggerAttackRelease(ch[k], '16n', time + step * 0.13, 0.22 - step * 0.04));
+            }, 2.4).start('+1.2');
+          },
+          stop() {
+            if(cL) { cL.stop(); cL.dispose(); cL = null; }
+            if(aL) { aL.stop(); aL.dispose(); aL = null; }
+            sw.releaseAll();
+          },
+        };
+      })();
+
+      // 5. Shimmer Kalimba (Карплус–Стронг + шиммер октавой вверх)
+      eng.shimmer = (() => {
+        const rev = new Tone.Reverb({ decay: 9.5, preDelay: 0.05, wet: 0.72 }).connect(waveGate);
+        const shift = new Tone.PitchShift({ pitch: 12, windowSize: 0.12, feedback: 0.25, wet: 0.45 }).connect(rev);
+        const del = new Tone.PingPongDelay({ delayTime: '4n.', feedback: 0.38, wet: 0.3 }).connect(shift);
+        del.connect(rev);
+        const plk = new Tone.PluckSynth({ attackNoise: 0.9, dampening: 2600, resonance: 0.965, release: 1.8 }).connect(del);
+        plk.volume.value = -5;
+        const sub = new Tone.Synth({ oscillator: { type: 'sine' }, envelope: { attack: 2.0, decay: 2.0, sustain: 0.4, release: 4.0 } }).connect(rev);
+        sub.volume.value = -16;
+        const sc = SCALES.shimmer;
+        let pL = null, bL = null, idx = 3;
+        return {
+          start() {
+            pL = new Tone.Loop((time) => {
+              if(Math.random() > 0.62) return;
+              idx = Math.max(0, Math.min(sc.length - 1, idx + (Math.random() < 0.5 ? -1 : 1) * (Math.random() < 0.6 ? 1 : 2)));
+              plk.triggerAttack(sc[idx], time);
+              if(Math.random() < 0.32) plk.triggerAttack(sc[Math.min(sc.length - 1, idx + 2)], time + 0.18);
+            }, 0.95).start(0);
+            bL = new Tone.Loop((time) => sub.triggerAttackRelease(['A2','F2','E2'][(Math.random() * 3) | 0], 6.5, time, 0.25), 8.0).start(0);
+          },
+          stop() {
+            if(pL) { pL.stop(); pL.dispose(); pL = null; }
+            if(bL) { bL.stop(); bL.dispose(); bL = null; }
+            sub.triggerRelease();
+          },
+        };
+      })();
+
+      // Процедурные SFX с пещерным ревербом (управляется геометрией мира!)
+      sfxRev = new Tone.Reverb({ decay: 3.0, wet: 0.18 }).connect(sfxBus);
+      sfxBand = new Tone.Filter(900, 'bandpass', -12).connect(sfxRev);
+      sfxNoise = new Tone.NoiseSynth({ noise: { type: 'brown' }, envelope: { attack: 0.004, decay: 0.08, sustain: 0, release: 0.04 } }).connect(sfxBand);
+      sfxThud = new Tone.MembraneSynth({ pitchDecay: 0.04, octaves: 3.5, oscillator: { type: 'sine' }, envelope: { attack: 0.003, decay: 0.14, sustain: 0, release: 0.06 } }).connect(sfxRev);
+      sfxPop = new Tone.Synth({ oscillator: { type: 'triangle' }, envelope: { attack: 0.002, decay: 0.07, sustain: 0, release: 0.04 } }).connect(sfxRev);
+
+      Tone.Transport.start();
+      ready = true;
+      applyMode();
+
+      // Режиссёр волн и тишины (раз в секунду)
+      setInterval(() => {
+        if(!ready || !AUDIO.enabled || AUDIO.musicMode !== 'auto') return;
+        if(--phaseLeft > 0) return;
+        if(waveOn) {
+          fadeSilence();
+          phaseLeft = 28 + ((Math.random() * 28) | 0); // 28..56 сек тишины и ветра
+        } else {
+          startEng(pickAutoEngine());
+          phaseLeft = 34 + ((Math.random() * 20) | 0); // 34..54 сек музыкальной волны
+        }
+      }, 1000);
+    } finally {
+      starting = false;
+    }
+  };
+
+  const applyMode = () => {
+    if(!ready) return;
+    if(!AUDIO.enabled || AUDIO.musicMode === 'off') { fadeSilence(); return; }
+    if(AUDIO.musicMode === 'auto') {
+      startEng(pickAutoEngine());
+      phaseLeft = 36 + ((Math.random() * 16) | 0);
+    } else {
+      startEng(AUDIO.musicMode);
+    }
+  };
+
+  return {
+    unlock() { if(!ready) init(); },
+    setEnabled(v) {
+      AUDIO.enabled = v;
+      if(ready) { master.gain.rampTo(v ? 1 : 0, 0.15); if(!v) fadeSilence(); else applyMode(); }
+    },
+    setMusicMode(m) { AUDIO.musicMode = m; if(!ready && m !== 'off') init(); else applyMode(); },
+    setMusicVol(db) { AUDIO.musicVol = db; if(ready) musicBus.volume.rampTo(db, 0.1); },
+    setSfxVol(db) { AUDIO.sfxVol = db; if(ready) sfxBus.volume.rampTo(db, 0.1); },
+    triggerWave() {
+      if(!ready) { init(); return; }
+      if(waveOn && AUDIO.musicMode === 'auto') { fadeSilence(); phaseLeft = 25; }
+      else { startEng(AUDIO.musicMode === 'auto' ? pickAutoEngine() : (AUDIO.musicMode === 'off' ? 'felt' : AUDIO.musicMode)); phaseLeft = 40; }
+    },
+    // Акустика по 5 лучам из геометрии вокселей: пещера усиливает эхо и глушит ветер
+    updateEnv(cave, high) {
+      envCave = cave; envHigh = high;
+      if(!ready || !AUDIO.enabled) return;
+      sfxRev.wet.rampTo(0.16 + cave * 0.54, 0.6);
+      const targetWind = cave > 0.5 ? -48 : (high > 0.5 ? -23 : -32);
+      airBus.volume.rampTo(targetWind, 0.8);
+    },
+    step(m, run) {
+      if(!ready || !AUDIO.enabled) return;
+      const p = matProfile(m), now = Tone.now();
+      footSide *= -1;
+      const j = 0.88 + Math.random() * 0.24 + (footSide > 0 ? 0.04 : -0.04);
+      sfxBand.frequency.setValueAtTime(p.stepF * j * (run ? 1.15 : 1), now);
+      sfxBand.Q.setValueAtTime(p.q, now);
+      sfxNoise.noise.type = p.noise;
+      sfxNoise.envelope.decay = run ? 0.055 : 0.075;
+      sfxNoise.triggerAttackRelease(0.06, now, (run ? 0.42 : 0.26) * (0.85 + Math.random() * 0.3));
+      sfxThud.triggerAttackRelease(p.digF * 0.62 * j, 0.05, now, run ? 0.2 : 0.11);
+    },
+    jump() {
+      if(!ready || !AUDIO.enabled) return;
+      const now = Tone.now();
+      sfxThud.triggerAttackRelease(110, 0.08, now, 0.28);
+      sfxPop.triggerAttackRelease(180, 0.07, now + 0.01, 0.12);
+      sfxPop.frequency.exponentialRampToValueAtTime(340, now + 0.09);
+    },
+    land(m, power) {
+      if(!ready || !AUDIO.enabled) return;
+      const p = matProfile(m), now = Tone.now(), k = Math.min(1, Math.max(0.25, power));
+      sfxThud.triggerAttackRelease(76 * (0.9 + Math.random() * 0.2), 0.14, now, 0.55 * k);
+      sfxBand.frequency.setValueAtTime(p.stepF * 0.85, now);
+      sfxNoise.envelope.decay = 0.11;
+      sfxNoise.triggerAttackRelease(0.09, now, 0.42 * k);
+    },
+    dig(m) {
+      if(!ready || !AUDIO.enabled) return;
+      const p = matProfile(m), now = Tone.now(), j = 0.9 + Math.random() * 0.2;
+      sfxThud.triggerAttackRelease(p.digF * j, 0.12, now, 0.52);
+      sfxBand.frequency.setValueAtTime(p.stepF * 1.15 * j, now);
+      sfxBand.Q.setValueAtTime(p.q * 0.8, now);
+      sfxNoise.noise.type = 'pink';
+      sfxNoise.envelope.decay = 0.13;
+      sfxNoise.triggerAttackRelease(0.11, now, 0.5);
+      for(let i = 0; i < 3 + ((Math.random() * 2) | 0); i++) {
+        const dt = 0.045 + i * 0.032 + Math.random() * 0.02;
+        sfxPop.triggerAttackRelease(p.placeF * (1.3 + Math.random() * 1.0), 0.024, now + dt, 0.08 + Math.random() * 0.07);
+      }
+    },
+    place(m) {
+      if(!ready || !AUDIO.enabled) return;
+      const p = matProfile(m), now = Tone.now();
+      const sc = SCALES[curEng] || SCALES.felt;
+      const freq = AUDIO.harmonicBuild
+        ? Tone.Frequency(sc[(Math.random() * sc.length) | 0]).toFrequency()
+        : p.placeF * (0.9 + Math.random() * 0.2);
+      sfxPop.triggerAttackRelease(freq, 0.06, now, 0.32);
+      sfxBand.frequency.setValueAtTime(p.stepF * 1.4, now);
+      sfxNoise.envelope.decay = 0.035;
+      sfxNoise.triggerAttackRelease(0.03, now, 0.18);
+    },
+    tick(m) {
+      if(!ready || !AUDIO.enabled) return;
+      sfxPop.triggerAttackRelease(240 + m * 28, 0.025, Tone.now(), 0.1);
+    },
+  };
+})();
+
 // ─────────────────────────── PLAYER ───────────────────────────
 const P = { x: N / 2 + 0.5, y: N - 2, z: N / 2 + 0.5, vy: 0, yaw: 0.6, pitch: -0.15, onGround: false, mat: 5 };
 
@@ -756,8 +1119,14 @@ const collides = (x, y, z) => {
 };
 
 const keys = new Set();
+let stepDist = 0;
+const matUnderFeet = () => {
+  const v = getVox(Math.floor(P.x), Math.floor(P.y - 0.5), Math.floor(P.z));
+  return v > 0 ? (((v - 1) / SHADES) | 0) : 6;
+};
 const movePlayer = (dt) => {
-  const sp = MOVE_SPEED * (keys.has('ShiftLeft') ? RUN_MULT : 1);
+  const running = keys.has('ShiftLeft');
+  const sp = MOVE_SPEED * (running ? RUN_MULT : 1);
   let fx = 0, fz = 0;
   if(keys.has('KeyW')) fz += 1;
   if(keys.has('KeyS')) fz -= 1;
@@ -768,8 +1137,10 @@ const movePlayer = (dt) => {
   const move = (fx || fz) ? sp : 0;
   const vx = ((fz / l) * sy + (fx / l) * cy) * move;
   const vz = ((fz / l) * cy - (fx / l) * sy) * move;
+  const wasOnGround = P.onGround, prevVy = P.vy;
+  const oldX = P.x, oldZ = P.z;
   P.vy -= GRAVITY * dt;
-  if(keys.has('Space') && P.onGround) { P.vy = JUMP_V; P.onGround = false; }
+  if(keys.has('Space') && P.onGround) { P.vy = JUMP_V; P.onGround = false; audio.jump(); }
 
   if(collides(P.x, P.y, P.z)) {
     for(let k = 0; k < N && collides(P.x, P.y, P.z); k++) P.y += 1;
@@ -783,6 +1154,15 @@ const movePlayer = (dt) => {
   if(!collides(P.x, ny, P.z)) { P.y = ny; P.onGround = false; }
   else { if(P.vy < 0) P.onGround = true; P.vy = 0; }
   if(P.y < 1) { P.y = 1; P.vy = 0; P.onGround = true; }
+
+  if(!wasOnGround && P.onGround && prevVy < -M(3.5)) {
+    audio.land(matUnderFeet(), (-prevVy - M(3.5)) / M(14));
+    stepDist = 0;
+  } else if(P.onGround) {
+    stepDist += Math.hypot(P.x - oldX, P.z - oldZ);
+    const stride = running ? M(1.85) : M(1.4);
+    if(stepDist >= stride) { stepDist = 0; audio.step(matUnderFeet(), running); }
+  }
 
   const mid = N / 2, trip = CHUNK * 0.5;
   if(P.x - mid > trip) { shiftWorld(CHUNK, 0); P.x -= CHUNK; }
@@ -1098,18 +1478,21 @@ const render = () => {
 
 (() => {
   addEventListener('keydown', (e) => {
+    audio.unlock();
     keys.add(e.code);
     if(e.code === 'Space') e.preventDefault();
     if(e.code === 'KeyH') document.body.classList.toggle('clean');
     const n = Number(e.key);
-    if(n >= 1 && n <= 9) P.mat = n - 1;
-    else if(e.key === '0') P.mat = 9;
+    if(n >= 1 && n <= 9) { P.mat = n - 1; audio.tick(P.mat); }
+    else if(e.key === '0') { P.mat = 9; audio.tick(P.mat); }
   });
   addEventListener('keyup', (e) => keys.delete(e.code));
   addEventListener('wheel', (e) => {
     P.mat = (P.mat + (e.deltaY > 0 ? 1 : -1) + MATS) % MATS;
+    audio.tick(P.mat);
   }, { passive: true });
   cv.addEventListener('click', () => {
+    audio.unlock();
     if(document.pointerLockElement !== cv) cv.requestPointerLock()?.catch?.(() => {});
   });
   addEventListener('mousemove', (e) => {
@@ -1119,20 +1502,37 @@ const render = () => {
   });
   addEventListener('contextmenu', (e) => e.preventDefault());
   addEventListener('mousedown', (e) => {
+    audio.unlock();
     if(document.pointerLockElement !== cv) return;
     const cyy = Math.cos(P.yaw), syy = Math.sin(P.yaw), cpp = Math.cos(P.pitch), spp = Math.sin(P.pitch);
     const dx = cpp * syy, dy = spp, dz = cpp * cyy;
     if(!trace(P.x, P.y + EYE, P.z, dx, dy, dz, REACH)) return;
 
+    const hitMat = st.type > 0 ? (((st.type - 1) / SHADES) | 0) : 6;
     const px = P.x + dx * st.t, py = P.y + EYE + dy * st.t, pz = P.z + dz * st.t;
     const off = e.button === 0 ? -0.5 : 0.5;
     sphereEdit(px + st.nx * off, py + st.ny * off, pz + st.nz * off, DIG_R, e.button === 0 ? 0 : base(P.mat) + 1);
+    if(e.button === 0) audio.dig(hitMat); else audio.place(P.mat);
   });
   addEventListener('resize', resize);
 
   const hud = document.getElementById('hud');
 
-  let last = performance.now(), fps = 0, hudT = 0, renderMs = 0;
+  // Проверка окружения 5 короткими лучами (раз в 0.5 с): пещера / открытое небо / высота
+  const senseEnv = () => {
+    const ex = P.x, ey = P.y + EYE, ez = P.z;
+    const roof = trace(ex, ey, ez, 0, 1, 0, 48) ? 1 : 0;
+    let walls = 0;
+    if(trace(ex, ey, ez, 1, 0, 0, 26)) walls++;
+    if(trace(ex, ey, ez, -1, 0, 0, 26)) walls++;
+    if(trace(ex, ey, ez, 0, 0, 1, 26)) walls++;
+    if(trace(ex, ey, ez, 0, 0, -1, 26)) walls++;
+    const cave = roof ? Math.min(1, 0.45 + walls * 0.16) : walls * 0.08;
+    const high = P.y > ISLE_Y - 24 ? 1 : 0;
+    audio.updateEnv(cave, high);
+  };
+
+  let last = performance.now(), fps = 0, hudT = 0, envT = 0, renderMs = 0;
   const frame = (now) => {
     const dt = Math.min(0.05, (now - last) / 1000);
     last = now;
@@ -1142,6 +1542,7 @@ const render = () => {
     const t0 = performance.now();
     render();
     renderMs = renderMs * 0.9 + (performance.now() - t0) * 0.1;
+    if(now - envT > 500) { envT = now; senseEnv(); }
     if(now - hudT > 250) {
       hudT = now;
       const liveBricks = blockCount - freeB.length;
@@ -1173,6 +1574,25 @@ const render = () => {
   pane.addBinding(knobs, 'SHADOW_DIST', { label: 'shadow far', min: 8, max: N / 2, step: 8 });
   pane.addBinding(knobs, 'SHADOW_DARK', { label: 'shadow dark', min: 0.1, max: 1, step: 0.05 });
   pane.addBinding(knobs, 'SHADOW_LOD', { label: 'shadow lod', min: 0, max: 4, step: 1 });
+
+  const audF = pane.addFolder({ title: 'Audio', expanded: true });
+  audF.addBinding(AUDIO, 'enabled', { label: 'sound' }).on('change', (e) => audio.setEnabled(e.value));
+  audF.addBinding(AUDIO, 'musicMode', {
+    label: 'music',
+    options: {
+      'auto (waves)': 'auto',
+      'felt piano': 'felt',
+      'eno loops': 'eno',
+      'cave drone': 'dark',
+      'fez retro': 'fez',
+      'shimmer': 'shimmer',
+      'off': 'off',
+    },
+  }).on('change', (e) => audio.setMusicMode(e.value));
+  audF.addBinding(AUDIO, 'musicVol', { label: 'music dB', min: -28, max: 0, step: 1 }).on('change', (e) => audio.setMusicVol(e.value));
+  audF.addBinding(AUDIO, 'sfxVol', { label: 'sfx dB', min: -24, max: 3, step: 1 }).on('change', (e) => audio.setSfxVol(e.value));
+  audF.addButton({ title: 'wave / silence' }).on('click', () => audio.triggerWave());
+
   pane.addButton({ title: '@vseplet' }).on('click', () => open('https://x.com/vseplet', '_blank'));
 
   resize();
