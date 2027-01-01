@@ -765,24 +765,36 @@ const audio = (() => {
   let master, musicBus, waveGate, airBus, sfxBus, sfxRev, airNoise, sfxBand, sfxNoise, sfxThud, sfxPop;
   let curEng = 'felt', waveOn = false, phaseLeft = 4, envCave = 0, envHigh = 0;
   const eng = {};
+  const lastTime = new WeakMap();
+  const safeT = (node, offset = 0) => {
+    const prev = lastTime.get(node) || 0;
+    const t = Math.max(Tone.now() + 0.008 + offset, prev + 0.008);
+    lastTime.set(node, t);
+    return t;
+  };
+  const safeCall = (fn) => { try { fn(); } catch {} };
 
-  const stopAllEng = () => Object.values(eng).forEach((e) => e.stop());
+  const stopAllEng = () => Object.values(eng).forEach((e) => safeCall(() => e.stop()));
 
   const startEng = (id) => {
     if(!ready || !AUDIO.enabled || AUDIO.musicMode === 'off') return;
     stopAllEng();
     curEng = id;
-    waveGate.gain.cancelScheduledValues(Tone.now());
-    waveGate.gain.rampTo(1, 1.8);
-    eng[id].start();
+    safeCall(() => {
+      waveGate.gain.cancelScheduledValues(Tone.now());
+      waveGate.gain.rampTo(1, 1.8);
+      eng[id].start();
+    });
     waveOn = true;
   };
 
   const fadeSilence = () => {
     if(!ready) return;
     waveOn = false;
-    waveGate.gain.cancelScheduledValues(Tone.now());
-    waveGate.gain.rampTo(0, 2.8);
+    safeCall(() => {
+      waveGate.gain.cancelScheduledValues(Tone.now());
+      waveGate.gain.rampTo(0, 2.8);
+    });
     setTimeout(() => { if(!waveOn) stopAllEng(); }, 2900);
   };
 
@@ -836,16 +848,18 @@ const audio = (() => {
           const m = motifs[(Math.random() * motifs.length) | 0];
           const r = roots[(Math.random() * roots.length) | 0];
           const tr = Math.random() < 0.35 ? 1 : 0;
-          bass.triggerAttackRelease(r, '1n', Tone.now() + 0.05, 0.28);
+          safeCall(() => bass.triggerAttackRelease(r, '1n', safeT(bass, 0.04), 0.28));
           let t = 0.25;
           m.forEach((deg, idx) => {
             const note = sc[Math.min(sc.length - 1, deg + tr)];
             const vel = 0.22 + Math.random() * 0.15 + (idx === 0 ? 0.05 : 0);
             ids.push(setTimeout(() => {
               if(!on) return;
-              const nt = Tone.now();
-              piano.triggerAttackRelease(note, '2n', nt, vel);
-              ham.triggerAttackRelease(0.02, nt, vel * 0.5);
+              safeCall(() => {
+                const nt = safeT(ham);
+                piano.triggerAttackRelease(note, '2n', nt, vel);
+                ham.triggerAttackRelease(0.02, nt, vel * 0.5);
+              });
             }, t * 1000));
             t += (idx === 1 ? 1.25 : 0.72) + (Math.random() * 0.24 - 0.08);
           });
@@ -857,14 +871,15 @@ const audio = (() => {
         };
       })();
 
-      // 2. Brian Eno Tape Loops (4 независимые петли простой длины)
+      // 2. Brian Eno Tape Loops (4 независимые петли простой длины, без Transport/TickSource!)
       eng.eno = (() => {
         const rev = new Tone.Reverb({ decay: 11, preDelay: 0.08, wet: 0.78 }).connect(waveGate);
-        const del = new Tone.FeedbackDelay({ delayTime: '2n.', feedback: 0.35, wet: 0.25 }).connect(rev);
+        const del = new Tone.FeedbackDelay({ delayTime: 0.75, feedback: 0.35, wet: 0.25 }).connect(rev);
         const lp = new Tone.Filter(1350, 'lowpass').connect(del);
         const sc = ['F2','C3','F3','G3','A3','C4','D4','E4','G4','A4'];
         const periods = [7.3, 11.1, 14.9, 19.7], pans = [-0.65, -0.2, 0.25, 0.7];
-        const loops = [], synths = [];
+        const synths = [], timers = [];
+        let on = false;
         periods.forEach((sec, idx) => {
           const pan = new Tone.Panner(pans[idx]).connect(lp);
           const s = new Tone.Synth({
@@ -872,18 +887,27 @@ const audio = (() => {
             envelope: { attack: 2.8 + idx * 0.5, decay: 1.5, sustain: 0.7, release: 4.5 },
           }).connect(pan);
           s.volume.value = -10 - idx * 1.5;
-          synths.push(s);
-          const vn = [sc[idx * 2], sc[idx * 2 + 1], sc[(idx * 2 + 3) % sc.length]];
-          let ni = 0;
-          loops.push(new Tone.Loop((time) => s.triggerAttackRelease(vn[ni++ % vn.length], sec * 0.55, time, 0.25 + Math.random() * 0.14), sec));
+          synths.push({ s, sec, vn: [sc[idx * 2], sc[idx * 2 + 1], sc[(idx * 2 + 3) % sc.length]], ni: 0 });
         });
+        const sched = (v, delayMs) => {
+          const id = setTimeout(() => {
+            if(!on) return;
+            const note = v.vn[v.ni++ % v.vn.length];
+            safeCall(() => v.s.triggerAttackRelease(note, v.sec * 0.55, safeT(v.s), 0.25 + Math.random() * 0.14));
+            sched(v, v.sec * 1000);
+          }, delayMs);
+          timers.push(id);
+        };
         return {
           start() {
-            loops.forEach((l, i) => l.start(`+${i * 1.4}`));
-            synths[0].triggerAttackRelease('F2', 5, Tone.now() + 0.05, 0.26);
-            synths[1].triggerAttackRelease('C4', 4, Tone.now() + 0.5, 0.2);
+            on = true;
+            synths.forEach((v, i) => sched(v, i === 0 ? 50 : i * 1400));
           },
-          stop() { loops.forEach((l) => l.stop()); synths.forEach((s) => s.triggerRelease()); },
+          stop() {
+            on = false;
+            timers.forEach(clearTimeout); timers.length = 0;
+            synths.forEach((v) => safeCall(() => v.s.triggerRelease(safeT(v.s))));
+          },
         };
       })();
 
@@ -903,25 +927,25 @@ const audio = (() => {
         const echo = new Tone.MembraneSynth({ pitchDecay: 0.18, octaves: 4, envelope: { attack: 0.04, decay: 0.8, sustain: 0, release: 1.5 } }).connect(rev);
         echo.volume.value = -10;
         const hz = [164.81, 174.61, 220, 246.94, 329.63, 349.23];
-        let lpLoop = null, oscOn = false;
+        let iv = null, oscOn = false;
         return {
           start() {
             if(!oscOn) { s1.start(); s2.start(); s3.start(); cn.start(); oscOn = true; }
             g.gain.rampTo(0.45, 2.2); mg.gain.rampTo(0.75, 2.8);
-            lpLoop = new Tone.Loop((time) => {
+            iv = setInterval(() => safeCall(() => {
               r1.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 4.5);
               r2.frequency.rampTo(hz[(Math.random() * hz.length) | 0], 5.5);
-              if(Math.random() < 0.45) echo.triggerAttackRelease(['E1','F1','B1'][(Math.random() * 3) | 0], '2n', time, 0.24 + Math.random() * 0.2);
-            }, 5.5).start(0);
+              if(Math.random() < 0.45) echo.triggerAttackRelease(['E1','F1','B1'][(Math.random() * 3) | 0], '2n', safeT(echo), 0.24 + Math.random() * 0.2);
+            }), 5500);
           },
-          stop() { if(lpLoop) { lpLoop.stop(); lpLoop.dispose(); lpLoop = null; } g.gain.rampTo(0, 1.0); mg.gain.rampTo(0, 1.0); },
+          stop() { clearInterval(iv); iv = null; g.gain.rampTo(0, 1.0); mg.gain.rampTo(0, 1.0); },
         };
       })();
 
       // 4. FEZ Retro Swells (тёплый PWM-синт + хорус + лёгкое насыщение + арпеджио)
       eng.fez = (() => {
         const rev = new Tone.Reverb({ decay: 5.5, wet: 0.52 }).connect(waveGate);
-        const del = new Tone.PingPongDelay({ delayTime: '8n.', feedback: 0.42, wet: 0.34 }).connect(rev);
+        const del = new Tone.PingPongDelay({ delayTime: 0.375, feedback: 0.42, wet: 0.34 }).connect(rev);
         const cho = new Tone.Chorus({ frequency: 0.4, delayTime: 3.5, depth: 0.65, wet: 0.5 }).connect(del).start();
         const sat = new Tone.Distortion(0.16).connect(cho);
         const lp = new Tone.Filter(950, 'lowpass').connect(sat);
@@ -931,24 +955,28 @@ const audio = (() => {
           envelope: { attack: 1.4, decay: 1.2, sustain: 0.55, release: 3.2 },
         }).connect(lp);
         sw.volume.value = -10;
-        const arp = new Tone.Synth({ oscillator: { type: 'square4' }, envelope: { attack: 0.005, decay: 0.14, sustain: 0, release: 0.2 } }).connect(del);
+        const arp = new Tone.PolySynth(Tone.Synth, {
+          maxPolyphony: 4, oscillator: { type: 'square4' },
+          envelope: { attack: 0.005, decay: 0.14, sustain: 0, release: 0.2 },
+        }).connect(del);
         arp.volume.value = -14;
         const chs = [['D3','A3','F4','C5'], ['C3','G3','E4','A4'], ['G2','D3','B3','F4'], ['A2','E3','C4','G4']];
-        let ci = 0, cL = null, aL = null;
+        let ci = 0, cIv = null, aIv = null;
         return {
           start() {
-            cL = new Tone.Loop((time) => sw.triggerAttackRelease(chs[ci++ % chs.length], 5.2, time, 0.25), 6.0).start(0);
-            aL = new Tone.Loop((time) => {
+            const playCh = () => safeCall(() => sw.triggerAttackRelease(chs[ci++ % chs.length], 5.2, safeT(sw), 0.25));
+            playCh();
+            cIv = setInterval(playCh, 6000);
+            aIv = setInterval(() => {
               if(Math.random() > 0.5) return;
               const ch = chs[(ci - 1 + chs.length) % chs.length];
-              (Math.random() < 0.5 ? [1, 2, 3] : [3, 2, 1]).forEach((k, step) => arp.triggerAttackRelease(ch[k], '16n', time + step * 0.13, 0.22 - step * 0.04));
-            }, 2.4).start('+1.2');
+              const baseT = safeT(arp);
+              (Math.random() < 0.5 ? [1, 2, 3] : [3, 2, 1]).forEach((k, step) => {
+                safeCall(() => arp.triggerAttackRelease(ch[k], '16n', baseT + step * 0.13, 0.22 - step * 0.04));
+              });
+            }, 2400);
           },
-          stop() {
-            if(cL) { cL.stop(); cL.dispose(); cL = null; }
-            if(aL) { aL.stop(); aL.dispose(); aL = null; }
-            sw.releaseAll();
-          },
+          stop() { clearInterval(cIv); clearInterval(aIv); cIv = aIv = null; sw.releaseAll(); arp.releaseAll(); },
         };
       })();
 
@@ -956,29 +984,29 @@ const audio = (() => {
       eng.shimmer = (() => {
         const rev = new Tone.Reverb({ decay: 9.5, preDelay: 0.05, wet: 0.72 }).connect(waveGate);
         const shift = new Tone.PitchShift({ pitch: 12, windowSize: 0.12, feedback: 0.25, wet: 0.45 }).connect(rev);
-        const del = new Tone.PingPongDelay({ delayTime: '4n.', feedback: 0.38, wet: 0.3 }).connect(shift);
+        const del = new Tone.PingPongDelay({ delayTime: 0.75, feedback: 0.38, wet: 0.3 }).connect(shift);
         del.connect(rev);
         const plk = new Tone.PluckSynth({ attackNoise: 0.9, dampening: 2600, resonance: 0.965, release: 1.8 }).connect(del);
         plk.volume.value = -5;
         const sub = new Tone.Synth({ oscillator: { type: 'sine' }, envelope: { attack: 2.0, decay: 2.0, sustain: 0.4, release: 4.0 } }).connect(rev);
         sub.volume.value = -16;
         const sc = SCALES.shimmer;
-        let pL = null, bL = null, idx = 3;
+        let pIv = null, bIv = null, idx = 3;
         return {
           start() {
-            pL = new Tone.Loop((time) => {
+            const playSub = () => safeCall(() => sub.triggerAttackRelease(['A2','F2','E2'][(Math.random() * 3) | 0], 6.5, safeT(sub), 0.25));
+            playSub();
+            bIv = setInterval(playSub, 8000);
+            pIv = setInterval(() => {
               if(Math.random() > 0.62) return;
               idx = Math.max(0, Math.min(sc.length - 1, idx + (Math.random() < 0.5 ? -1 : 1) * (Math.random() < 0.6 ? 1 : 2)));
-              plk.triggerAttack(sc[idx], time);
-              if(Math.random() < 0.32) plk.triggerAttack(sc[Math.min(sc.length - 1, idx + 2)], time + 0.18);
-            }, 0.95).start(0);
-            bL = new Tone.Loop((time) => sub.triggerAttackRelease(['A2','F2','E2'][(Math.random() * 3) | 0], 6.5, time, 0.25), 8.0).start(0);
+              safeCall(() => {
+                plk.triggerAttack(sc[idx], safeT(plk));
+                if(Math.random() < 0.32) plk.triggerAttack(sc[Math.min(sc.length - 1, idx + 2)], safeT(plk, 0.18));
+              });
+            }, 950);
           },
-          stop() {
-            if(pL) { pL.stop(); pL.dispose(); pL = null; }
-            if(bL) { bL.stop(); bL.dispose(); bL = null; }
-            sub.triggerRelease();
-          },
+          stop() { clearInterval(pIv); clearInterval(bIv); pIv = bIv = null; safeCall(() => sub.triggerRelease(safeT(sub))); },
         };
       })();
 
@@ -987,9 +1015,11 @@ const audio = (() => {
       sfxBand = new Tone.Filter(900, 'bandpass', -12).connect(sfxRev);
       sfxNoise = new Tone.NoiseSynth({ noise: { type: 'brown' }, envelope: { attack: 0.004, decay: 0.08, sustain: 0, release: 0.04 } }).connect(sfxBand);
       sfxThud = new Tone.MembraneSynth({ pitchDecay: 0.04, octaves: 3.5, oscillator: { type: 'sine' }, envelope: { attack: 0.003, decay: 0.14, sustain: 0, release: 0.06 } }).connect(sfxRev);
-      sfxPop = new Tone.Synth({ oscillator: { type: 'triangle' }, envelope: { attack: 0.002, decay: 0.07, sustain: 0, release: 0.04 } }).connect(sfxRev);
+      sfxPop = new Tone.PolySynth(Tone.Synth, {
+        maxPolyphony: 8, oscillator: { type: 'triangle' },
+        envelope: { attack: 0.002, decay: 0.07, sustain: 0, release: 0.04 },
+      }).connect(sfxRev);
 
-      Tone.Transport.start();
       ready = true;
       applyMode();
 
@@ -999,10 +1029,10 @@ const audio = (() => {
         if(--phaseLeft > 0) return;
         if(waveOn) {
           fadeSilence();
-          phaseLeft = 28 + ((Math.random() * 28) | 0); // 28..56 сек тишины и ветра
+          phaseLeft = 28 + ((Math.random() * 28) | 0);
         } else {
           startEng(pickAutoEngine());
-          phaseLeft = 34 + ((Math.random() * 20) | 0); // 34..54 сек музыкальной волны
+          phaseLeft = 34 + ((Math.random() * 20) | 0);
         }
       }, 1000);
     } finally {
@@ -1035,70 +1065,81 @@ const audio = (() => {
       if(waveOn && AUDIO.musicMode === 'auto') { fadeSilence(); phaseLeft = 25; }
       else { startEng(AUDIO.musicMode === 'auto' ? pickAutoEngine() : (AUDIO.musicMode === 'off' ? 'felt' : AUDIO.musicMode)); phaseLeft = 40; }
     },
-    // Акустика по 5 лучам из геометрии вокселей: пещера усиливает эхо и глушит ветер
     updateEnv(cave, high) {
       envCave = cave; envHigh = high;
       if(!ready || !AUDIO.enabled) return;
-      sfxRev.wet.rampTo(0.16 + cave * 0.54, 0.6);
-      const targetWind = cave > 0.5 ? -48 : (high > 0.5 ? -23 : -32);
-      airBus.volume.rampTo(targetWind, 0.8);
+      safeCall(() => {
+        sfxRev.wet.rampTo(0.16 + cave * 0.54, 0.6);
+        const targetWind = cave > 0.5 ? -48 : (high > 0.5 ? -23 : -32);
+        airBus.volume.rampTo(targetWind, 0.8);
+      });
     },
     step(m, run) {
       if(!ready || !AUDIO.enabled) return;
-      const p = matProfile(m), now = Tone.now();
-      footSide *= -1;
-      const j = 0.88 + Math.random() * 0.24 + (footSide > 0 ? 0.04 : -0.04);
-      sfxBand.frequency.setValueAtTime(p.stepF * j * (run ? 1.15 : 1), now);
-      sfxBand.Q.setValueAtTime(p.q, now);
-      sfxNoise.noise.type = p.noise;
-      sfxNoise.envelope.decay = run ? 0.055 : 0.075;
-      sfxNoise.triggerAttackRelease(0.06, now, (run ? 0.42 : 0.26) * (0.85 + Math.random() * 0.3));
-      sfxThud.triggerAttackRelease(p.digF * 0.62 * j, 0.05, now, run ? 0.2 : 0.11);
+      safeCall(() => {
+        const p = matProfile(m), tN = safeT(sfxNoise), tM = safeT(sfxThud);
+        footSide *= -1;
+        const j = 0.88 + Math.random() * 0.24 + (footSide > 0 ? 0.04 : -0.04);
+        sfxBand.frequency.setValueAtTime(p.stepF * j * (run ? 1.15 : 1), tN);
+        sfxBand.Q.setValueAtTime(p.q, tN);
+        sfxNoise.noise.type = p.noise;
+        sfxNoise.envelope.decay = run ? 0.055 : 0.075;
+        sfxNoise.triggerAttackRelease(0.06, tN, (run ? 0.42 : 0.26) * (0.85 + Math.random() * 0.3));
+        sfxThud.triggerAttackRelease(p.digF * 0.62 * j, 0.05, tM, run ? 0.2 : 0.11);
+      });
     },
     jump() {
       if(!ready || !AUDIO.enabled) return;
-      const now = Tone.now();
-      sfxThud.triggerAttackRelease(110, 0.08, now, 0.28);
-      sfxPop.triggerAttackRelease(180, 0.07, now + 0.01, 0.12);
-      sfxPop.frequency.exponentialRampToValueAtTime(340, now + 0.09);
+      safeCall(() => {
+        const tM = safeT(sfxThud), tP = safeT(sfxPop);
+        sfxThud.triggerAttackRelease(110, 0.08, tM, 0.28);
+        sfxPop.triggerAttackRelease(220, 0.06, tP, 0.11);
+        sfxPop.triggerAttackRelease(330, 0.05, tP + 0.035, 0.08);
+      });
     },
     land(m, power) {
       if(!ready || !AUDIO.enabled) return;
-      const p = matProfile(m), now = Tone.now(), k = Math.min(1, Math.max(0.25, power));
-      sfxThud.triggerAttackRelease(76 * (0.9 + Math.random() * 0.2), 0.14, now, 0.55 * k);
-      sfxBand.frequency.setValueAtTime(p.stepF * 0.85, now);
-      sfxNoise.envelope.decay = 0.11;
-      sfxNoise.triggerAttackRelease(0.09, now, 0.42 * k);
+      safeCall(() => {
+        const p = matProfile(m), tM = safeT(sfxThud), tN = safeT(sfxNoise), k = Math.min(1, Math.max(0.25, power));
+        sfxThud.triggerAttackRelease(76 * (0.9 + Math.random() * 0.2), 0.14, tM, 0.55 * k);
+        sfxBand.frequency.setValueAtTime(p.stepF * 0.85, tN);
+        sfxNoise.envelope.decay = 0.11;
+        sfxNoise.triggerAttackRelease(0.09, tN, 0.42 * k);
+      });
     },
     dig(m) {
       if(!ready || !AUDIO.enabled) return;
-      const p = matProfile(m), now = Tone.now(), j = 0.9 + Math.random() * 0.2;
-      sfxThud.triggerAttackRelease(p.digF * j, 0.12, now, 0.52);
-      sfxBand.frequency.setValueAtTime(p.stepF * 1.15 * j, now);
-      sfxBand.Q.setValueAtTime(p.q * 0.8, now);
-      sfxNoise.noise.type = 'pink';
-      sfxNoise.envelope.decay = 0.13;
-      sfxNoise.triggerAttackRelease(0.11, now, 0.5);
-      for(let i = 0; i < 3 + ((Math.random() * 2) | 0); i++) {
-        const dt = 0.045 + i * 0.032 + Math.random() * 0.02;
-        sfxPop.triggerAttackRelease(p.placeF * (1.3 + Math.random() * 1.0), 0.024, now + dt, 0.08 + Math.random() * 0.07);
-      }
+      safeCall(() => {
+        const p = matProfile(m), tM = safeT(sfxThud), tN = safeT(sfxNoise), tP = safeT(sfxPop), j = 0.9 + Math.random() * 0.2;
+        sfxThud.triggerAttackRelease(p.digF * j, 0.12, tM, 0.52);
+        sfxBand.frequency.setValueAtTime(p.stepF * 1.15 * j, tN);
+        sfxBand.Q.setValueAtTime(p.q * 0.8, tN);
+        sfxNoise.noise.type = 'pink';
+        sfxNoise.envelope.decay = 0.13;
+        sfxNoise.triggerAttackRelease(0.11, tN, 0.5);
+        for(let i = 0; i < 3 + ((Math.random() * 2) | 0); i++) {
+          const dt = 0.045 + i * 0.032 + Math.random() * 0.02;
+          sfxPop.triggerAttackRelease(p.placeF * (1.3 + Math.random() * 1.0), 0.024, tP + dt, 0.08 + Math.random() * 0.07);
+        }
+      });
     },
     place(m) {
       if(!ready || !AUDIO.enabled) return;
-      const p = matProfile(m), now = Tone.now();
-      const sc = SCALES[curEng] || SCALES.felt;
-      const freq = AUDIO.harmonicBuild
-        ? Tone.Frequency(sc[(Math.random() * sc.length) | 0]).toFrequency()
-        : p.placeF * (0.9 + Math.random() * 0.2);
-      sfxPop.triggerAttackRelease(freq, 0.06, now, 0.32);
-      sfxBand.frequency.setValueAtTime(p.stepF * 1.4, now);
-      sfxNoise.envelope.decay = 0.035;
-      sfxNoise.triggerAttackRelease(0.03, now, 0.18);
+      safeCall(() => {
+        const p = matProfile(m), tP = safeT(sfxPop), tN = safeT(sfxNoise);
+        const sc = SCALES[curEng] || SCALES.felt;
+        const freq = AUDIO.harmonicBuild
+          ? Tone.Frequency(sc[(Math.random() * sc.length) | 0]).toFrequency()
+          : p.placeF * (0.9 + Math.random() * 0.2);
+        sfxPop.triggerAttackRelease(freq, 0.06, tP, 0.32);
+        sfxBand.frequency.setValueAtTime(p.stepF * 1.4, tN);
+        sfxNoise.envelope.decay = 0.035;
+        sfxNoise.triggerAttackRelease(0.03, tN, 0.18);
+      });
     },
     tick(m) {
       if(!ready || !AUDIO.enabled) return;
-      sfxPop.triggerAttackRelease(240 + m * 28, 0.025, Tone.now(), 0.1);
+      safeCall(() => sfxPop.triggerAttackRelease(240 + m * 28, 0.025, safeT(sfxPop), 0.1));
     },
   };
 })();
