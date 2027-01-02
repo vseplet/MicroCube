@@ -219,9 +219,14 @@ const noise3 = (x, y, z, s) => {
 };
 
 const MATS = 14, SHADES = 3;
-const PAL_R = new Uint8Array(1 + MATS * SHADES);
-const PAL_G = new Uint8Array(1 + MATS * SHADES);
-const PAL_B = new Uint8Array(1 + MATS * SHADES);
+const BARK_BASE  = 1 + MATS * SHADES;      // 43..45: тёмная кора
+const LEAF_BASE  = BARK_BASE + SHADES;     // 46..48: кислотно-барби-маджента
+const LEAF_LIME  = LEAF_BASE + SHADES;     // 49..51: токсично-кислотный лайм
+const LEAF_CYAN  = LEAF_LIME + SHADES;     // 52..54: электрик-циан
+const LEAF_PURP  = LEAF_CYAN + SHADES;     // 55..57: ядерно-фиолетовый неон
+const PAL_R = new Uint8Array(LEAF_PURP + SHADES);
+const PAL_G = new Uint8Array(LEAF_PURP + SHADES);
+const PAL_B = new Uint8Array(LEAF_PURP + SHADES);
 {
   let idx = 1;
   for(let m = 0; m < MATS; m++) {
@@ -236,6 +241,14 @@ const PAL_B = new Uint8Array(1 + MATS * SHADES);
       idx++;
     }
   }
+  const extra = [
+    [68, 52, 42], [86, 66, 52], [54, 41, 33],       // кора
+    [248, 58, 188], [255, 106, 220], [204, 34, 150],// кислотно-барби-маджента
+    [164, 255, 42], [202, 255, 92], [118, 214, 22], // токсичный лайм
+    [32, 244, 255], [96, 252, 255], [16, 192, 218], // электрик-циан
+    [168, 62, 255], [202, 108, 255], [128, 36, 212],// ядерный фиолет
+  ];
+  for(const [r, g, b] of extra) { PAL_R[idx] = r; PAL_G[idx] = g; PAL_B[idx] = b; idx++; }
 }
 const base = (m) => 1 + m * SHADES;
 const pick = (m, x, y, z) => base(m) + ((hash2(x * 7 + y, z * 13 + y, 5) * SHADES) | 0);
@@ -312,6 +325,118 @@ const genColumn = (x, z) => {
     for(let y = y0; y < y1; y++) {
       blocks[(cb << 12) | inXZ | ((y & 15) << 4)] = 0;
       brickOcc[(cb << 9) | occXZ | (((y & 15) >> 1) << 3)] &= ~(1 << (bitXZ | ((y & 1) << 1)));
+    }
+  }
+
+  // Редкие разнообразные саванновые деревья (4 архетипа: акация, баобаб, канделябр с лианами, сухое дерево) — O(1) по ячейке 80×80!
+  const TREE_CELL = 80;
+  const tcx = Math.floor(wx / TREE_CELL), tcz = Math.floor(wz / TREE_CELL);
+  if(hash2(tcx, tcz, 911) < 0.25) {
+    const tx = tcx * TREE_CELL + 22 + ((hash2(tcx, tcz, 912) * 36) | 0);
+    const tz = tcz * TREE_CELL + 22 + ((hash2(tcx, tcz, 913) * 36) | 0);
+    const dx = wx - tx, dz = wz - tz;
+    if(dx * dx + dz * dz <= 400) {
+      const ty = blockTop(tx, tz);
+      if(ty > 8 && ty < N - 44 && Math.abs(noise3(tx / CAVE_SIZE, (ty - 2) / CAVE_SIZE, tz / CAVE_SIZE, 41) - 0.5) >= CAVE_WIDTH) {
+        const kindR = hash2(tcx, tcz, 914);
+        const kind = kindR < 0.42 ? 0 : kindR < 0.68 ? 1 : kindR < 0.88 ? 2 : 3; // 0=акация, 1=баобаб, 2=канделябр+лианы, 3=сухое
+        const leafPals = [LEAF_BASE, LEAF_LIME, LEAF_CYAN, LEAF_PURP];
+        const leafBase = leafPals[(hash2(tcx, tcz, 917) * 4) | 0];
+        const putT = (y, mat) => { if(y >= 0 && y < N && !occFast(x, y, z)) voxSet(x, y, z, mat); };
+        const barkAt = (y) => BARK_BASE + ((hash2(wx * 5 + y, wz * 7, 93) * SHADES) | 0);
+        const leafAt = (y) => leafBase + ((hash2(wx * 7 + y, wz * 13, 95) * SHADES) | 0);
+
+        const drawSeg = (x0, y0, z0, x1, y1, z1, r0, r1) => {
+          const steps = Math.max(1, Math.ceil(Math.abs(y1 - y0)));
+          const ya = Math.min(y0, y1) | 0, yb = Math.ceil(Math.max(y0, y1));
+          for(let y = ya; y <= yb; y++) {
+            const u = Math.max(0, Math.min(1, (y - y0) / (y1 - y0 || 1)));
+            const cx0 = x0 + (x1 - x0) * u, cz0 = z0 + (z1 - z0) * u, r = r0 + (r1 - r0) * u;
+            const ddx = wx - cx0, ddz = wz - cz0;
+            if(ddx * ddx + ddz * ddz <= r * r) putT(y, barkAt(y));
+          }
+        };
+        const drawCanopy = (cx0, cy0, cz0, rad, flatH, vines) => {
+          const md = Math.hypot(wx - cx0, wz - cz0);
+          const edge = (hash2(wx, wz, 925 + (cy0 | 0)) - 0.5) * 2.8;
+          if(md > rad + edge) return;
+          const dome = Math.max(0, 1 - (md / (rad + 1)) ** 2);
+          const thick = Math.max(1, Math.round(1.1 + dome * flatH));
+          const yBot = (cy0 | 0) + (md > rad * 0.68 ? 1 : 0);
+          for(let dy = 0; dy < thick; dy++) {
+            const yy = yBot + dy;
+            // Просветы внутри кроны, чтобы листва была воздушной и рваной
+            if(md > rad * 0.55 && hash2(wx * 3 + yy, wz * 5, 928) > 0.72) continue;
+            putT(yy, leafAt(yy));
+          }
+          // Свисающие лианы по краю кроны
+          if(vines && md > rad * 0.5 && md < rad * 0.95 && hash2(wx, wz, 929) < 0.16) {
+            const vLen = 3 + ((hash2(wx, wz, 930) * 6) | 0);
+            for(let dy = 1; dy <= vLen; dy++) putT(yBot - dy, leafAt(yBot - dy));
+          }
+        };
+
+        const ang0 = hash2(tcx, tcz, 919) * 6.283;
+        if(kind === 0) {
+          // 0: Раскидистая саванновая акация с 3 ветками-зонтиками разной высоты
+          const th = 14 + ((hash2(tcx, tcz, 915) * 11) | 0);
+          const lx = (hash2(tcx, tcz, 916) - 0.5) * 7, lz = (hash2(tcx, tcz, 918) - 0.5) * 7;
+          drawSeg(tx, ty - 1, tz, tx + lx, ty + th, tz + lz, 1.9, 1.0);
+          const nBr = 2 + ((hash2(tcx, tcz, 920) * 2) | 0);
+          for(let i = 0; i < nBr; i++) {
+            const a = ang0 + i * (6.283 / nBr) + (hash2(tcx + i, tcz, 921) - 0.5) * 0.7;
+            const u0 = 0.45 + i * 0.14;
+            const sx = tx + lx * u0, sy = ty + th * u0, sz = tz + lz * u0;
+            const reach = 6.5 + hash2(tcx, tcz + i, 922) * 5.5;
+            const ex = sx + Math.cos(a) * reach, ey = ty + th - 1 + ((i % 2) * 3 - 1), ez = sz + Math.sin(a) * reach;
+            drawSeg(sx, sy, sz, ex, ey, ez, 1.15, 0.85);
+            drawCanopy(ex, ey, ez, 5.5 + hash2(tcx + i, tcz + i, 923) * 4.5, 2.2, false);
+          }
+          drawCanopy(tx + lx, ty + th, tz + lz, 7.5 + hash2(tcx, tcz, 924) * 4.5, 2.4, false);
+        } else if(kind === 1) {
+          // 1: Толстый бутылкообразный баобаб с пучками листвы на коротких ветках
+          const th = 16 + ((hash2(tcx, tcz, 915) * 9) | 0);
+          for(let y = ty - 1; y <= ty + th; y++) {
+            const u = Math.max(0, (y - ty) / th);
+            const r = 3.8 * (1 - u * 0.32) + Math.sin(u * 3.14) * 0.6;
+            if(dx * dx + dz * dz <= r * r) putT(y, barkAt(y));
+          }
+          for(let i = 0; i < 4; i++) {
+            const a = ang0 + i * 1.57 + (hash2(tcx + i, tcz, 921) - 0.5) * 0.5;
+            const reach = 6.5 + hash2(tcx, tcz + i, 922) * 4.0;
+            const ex = tx + Math.cos(a) * reach, ey = ty + th + 3 + (i % 2) * 2, ez = tz + Math.sin(a) * reach;
+            drawSeg(tx, ty + th - 2, tz, ex, ey, ez, 1.6, 0.9);
+            drawCanopy(ex, ey, ez, 4.5 + hash2(tcx + i, tcz, 923) * 2.5, 3.2, false);
+          }
+        } else if(kind === 2) {
+          // 2: Высокое S-образное дерево-канделябр со свисающими кислотными лианами!
+          const th = 22 + ((hash2(tcx, tcz, 915) * 10) | 0);
+          const sA = Math.cos(ang0), sB = Math.sin(ang0);
+          for(let y = ty - 1; y <= ty + th; y++) {
+            const u = Math.max(0, (y - ty) / th);
+            const bend = Math.sin(u * 4.2) * 3.2;
+            const cx0 = tx + sA * bend, cz0 = tz + sB * bend, r = 1.7 - u * 0.6;
+            if((wx - cx0) ** 2 + (wz - cz0) ** 2 <= r * r) putT(y, barkAt(y));
+          }
+          const topB = Math.sin(4.2) * 3.2;
+          drawCanopy(tx + sA * topB, ty + th, tz + sB * topB, 9.5 + hash2(tcx, tcz, 924) * 3.5, 2.8, true);
+          const midB = Math.sin(2.6) * 3.2;
+          drawCanopy(tx + sA * midB + sB * 4.5, ty + th * 0.66, tz + sB * midB - sA * 4.5, 5.5, 2.0, true);
+        } else {
+          // 3: Кривое полусухое дерево-силуэт с парой крошечных кринжовых пучков
+          const th = 13 + ((hash2(tcx, tcz, 915) * 8) | 0);
+          const lx = (hash2(tcx, tcz, 916) - 0.5) * 8, lz = (hash2(tcx, tcz, 918) - 0.5) * 8;
+          drawSeg(tx, ty - 1, tz, tx + lx, ty + th, tz + lz, 1.8, 0.7);
+          for(let i = 0; i < 3; i++) {
+            const a = ang0 + i * 2.1;
+            const u0 = 0.4 + i * 0.2;
+            const sx = tx + lx * u0, sy = ty + th * u0, sz = tz + lz * u0;
+            const ex = sx + Math.cos(a) * 6, ey = sy + 5, ez = sz + Math.sin(a) * 6;
+            drawSeg(sx, sy, sz, ex, ey, ez, 1.0, 0.6);
+            if(i === 2) drawCanopy(ex, ey, ez, 3.2, 1.8, false);
+          }
+        }
+      }
     }
   }
 };
